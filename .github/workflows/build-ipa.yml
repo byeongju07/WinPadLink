@@ -1,0 +1,70 @@
+name: Build SideStore IPA
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release iOS app
+        run: |
+          xcodebuild clean build \
+            -project ios/WinPadLink.xcodeproj \
+            -scheme WinPadLink \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package WinPadLink.ipa for SideStore
+        run: |
+          rm -rf Payload WinPadLink.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/WinPadLink.app Payload/
+          chmod +x Payload/WinPadLink.app/WinPadLink
+          zip -qry WinPadLink.ipa Payload
+          ls -lh WinPadLink.ipa
+
+      - name: Upload WinPadLink.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinPadLink-IPA
+          path: WinPadLink.ipa
+          if-no-files-found: error
+
+      - name: Publish WinPadLink.ipa to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "WinPadLink Latest IPA (SideStore)"
+          body: |
+            SideStore 설치용 무서명 `WinPadLink.ipa` 빌드 파일입니다.
+            1. iPhone / iPad에서 아래 `WinPadLink.ipa`를 다운로드합니다.
+            2. **SideStore** 앱의 **My Apps → (+)** 버튼을 눌러 다운로드한 `WinPadLink.ipa`를 선택해 설치합니다.
+            3. Windows 노트북에서는 `windows/WinPadLinkHost.exe`를 실행합니다.
+          files: WinPadLink.ipa
+          make_latest: true
