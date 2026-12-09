@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
-using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -21,19 +20,23 @@ namespace WinPadLinkHost
         private readonly WebSocketServer _wsServer;
         private readonly ScreenStreamer _streamer;
         private readonly BleHidServer _bleServer;
+        private readonly ControlOverlayForm _overlayForm;
 
         // UI Controls
         private Label _lblIpInfo;
         private Label _lblClientStatus;
-        private ComboBox _cmbMonitors;
-        private ComboBox _cmbFps;
-        private ComboBox _cmbQuality;
-        private CheckBox _chkAutoClipboard;
         private Label _lblBleStatus;
         private Label _lblControlModeBanner;
         private Button _btnBleToggle;
         private Button _btnToggleIosControl;
         private ComboBox _cmbEdgeSwitch;
+        private CheckBox _chkCtrlToCmd;
+        private ComboBox _cmbHangulKey;
+        private TextBox _txtDirectSend;
+        private ComboBox _cmbMonitors;
+        private ComboBox _cmbFps;
+        private ComboBox _cmbQuality;
+        private CheckBox _chkAutoClipboard;
         private TextBox _txtLog;
         private System.Windows.Forms.Timer _uiTimer;
 
@@ -41,7 +44,7 @@ namespace WinPadLinkHost
         private string _lastRemoteClipText = null;
         private long _ignoreClipboardUntilTick = 0;
 
-        // Low-level hooks for BLE HID KVM mode
+        // Low-level hooks for Laptop -> Phone/Pad Mouse & Keyboard forwarding
         private IntPtr _mouseHook = IntPtr.Zero;
         private IntPtr _keyboardHook = IntPtr.Zero;
         private NativeMethods.LowLevelProc _mouseProcDelegate;
@@ -50,20 +53,27 @@ namespace WinPadLinkHost
         private volatile bool _recenteringCursor = false;
         private int _anchorX = 500;
         private int _anchorY = 500;
-        private int _virtualIosX = 600;
+        private int _virtualIosX = 500;
+        private int _virtualIosY = 400;
         private bool _ctrlHeld = false;
         private bool _altHeld = false;
-        private volatile int _edgeMode = 0; // 0=Off, 1=Left Edge, 2=Right Edge
+        private bool _shiftHeld = false;
+        private bool _winHeld = false;
+
+        // Edge mode: 0=Off (Hotkey only), 1=Right Edge, 2=Left Edge, 3=Bottom Edge, 4=Top Edge
+        private volatile int _edgeMode = 1;
 
         public MainForm()
         {
-            Text = "WinPadLink Host — Windows ↔ iPhone/iPad 통합 연동";
-            Size = new Size(720, 680);
-            MinimumSize = new Size(680, 640);
+            Text = "WinPadLink Host v" + AppVersion.Current + " — 노트북 키보드·마우스·클립보드·듀얼모니터 공유";
+            Size = new Size(740, 760);
+            MinimumSize = new Size(700, 720);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 21, 28);
             ForeColor = Color.FromArgb(230, 234, 242);
             Font = new Font("Malgun Gothic", 9.5f, FontStyle.Regular);
+
+            _overlayForm = new ControlOverlayForm();
 
             BuildUi();
 
@@ -84,7 +94,7 @@ namespace WinPadLinkHost
             {
                 SafeInvoke(delegate
                 {
-                    _lblBleStatus.Text = "상태: " + status;
+                    _lblBleStatus.Text = "BLE 상태: " + status;
                     AppendLog("[BLE] " + status);
                 });
             };
@@ -94,7 +104,7 @@ namespace WinPadLinkHost
             _uiTimer.Tick += OnUiTimerTick;
         }
 
-        protected override void OnLoad(EventArgs e)
+        protected override async void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
 
@@ -110,15 +120,39 @@ namespace WinPadLinkHost
             {
                 _wsServer.Start();
                 _streamer.Start();
-                AppendLog(string.Format("서버 시작됨 — 포트 {0} (자동 검색 UDP {1})", ServerPort, DiscoveryPort));
+                AppendLog(string.Format("Wi-Fi 연동 서버 시작됨 — 포트 {0} (자동 검색 UDP {1})", ServerPort, DiscoveryPort));
             }
             catch (Exception ex)
             {
                 AppendLog("서버 시작 오류: " + ex.Message);
-                MessageBox.Show("포트 " + ServerPort + " 바인딩에 실패했습니다:\n" + ex.Message, "WinPadLink 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
 
             _uiTimer.Start();
+
+            // Auto-start BLE HID server so iPhone/iPad can immediately pair in Settings > Bluetooth!
+            await StartBleHidAutoAsync();
+        }
+
+        private async System.Threading.Tasks.Task StartBleHidAutoAsync()
+        {
+            try
+            {
+                string err = await _bleServer.StartAsync();
+                if (err == null)
+                {
+                    _btnBleToggle.Text = "BLE 송출 끄기";
+                    _btnBleToggle.BackColor = Color.FromArgb(185, 28, 28);
+                }
+                else
+                {
+                    _lblBleStatus.Text = "BLE 안내: " + err + " (Wi-Fi 앱 내 입력 전달은 그대로 작동합니다)";
+                    AppendLog("[BLE 안내] " + err);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[BLE 초기화 예외] " + ex.Message);
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -129,6 +163,7 @@ namespace WinPadLinkHost
             NativeMethods.RemoveClipboardFormatListener(Handle);
 
             _uiTimer.Stop();
+            if (_overlayForm != null && !_overlayForm.IsDisposed) _overlayForm.Dispose();
             _streamer.Dispose();
             _wsServer.Dispose();
             _bleServer.Dispose();
@@ -140,42 +175,147 @@ namespace WinPadLinkHost
         {
             Panel root = new Panel();
             root.Dock = DockStyle.Fill;
-            root.Padding = new Padding(16);
+            root.Padding = new Padding(14);
             Controls.Add(root);
 
-            int y = 10;
+            int y = 8;
 
             // 1. Top Connection Card
-            GroupBox grpNet = CreateCard("1. 기기 연결 정보 (같은 Wi-Fi 또는 USB 핫스팟)", 10, y, 665, 108);
+            GroupBox grpNet = CreateCard("1. 기기 연결 정보 (같은 Wi-Fi 또는 USB 핫스팟)", 10, y, 690, 96);
             _lblIpInfo = new Label();
-            _lblIpInfo.Location = new Point(14, 26);
-            _lblIpInfo.Size = new Size(635, 44);
-            _lblIpInfo.Font = new Font("Malgun Gothic", 10.5f, FontStyle.Bold);
+            _lblIpInfo.Location = new Point(14, 24);
+            _lblIpInfo.Size = new Size(540, 42);
+            _lblIpInfo.Font = new Font("Malgun Gothic", 10.0f, FontStyle.Bold);
             _lblIpInfo.ForeColor = Color.FromArgb(96, 165, 250);
             grpNet.Controls.Add(_lblIpInfo);
 
             _lblClientStatus = new Label();
-            _lblClientStatus.Location = new Point(14, 74);
-            _lblClientStatus.Size = new Size(460, 24);
+            _lblClientStatus.Location = new Point(14, 68);
+            _lblClientStatus.Size = new Size(540, 22);
             _lblClientStatus.ForeColor = Color.FromArgb(167, 243, 208);
-            _lblClientStatus.Text = "연결된 iOS 기기: 0대 (대기 중)";
+            _lblClientStatus.Text = "Wi-Fi 연결된 iOS 기기: 0대  |  블루투스 연결 기기: 0대";
             grpNet.Controls.Add(_lblClientStatus);
 
-            Button btnRefreshIp = CreateButton("IP 새로고침", 535, 68, 115, 28, false);
+            Button btnRefreshIp = CreateButton("IP 새로고침", 560, 26, 116, 28, false);
             btnRefreshIp.Click += delegate { UpdateNetworkInfo(); };
             grpNet.Controls.Add(btnRefreshIp);
             root.Controls.Add(grpNet);
-            y += 118;
+            y += 104;
 
-            // 2. Dual Monitor Card
-            GroupBox grpMon = CreateCard("2. 듀얼 모니터 스트리밍 설정", 10, y, 665, 126);
-            Label lblMon = CreateLabel("전송할 모니터:", 14, 30, 95);
+            // 2. PRIMARY FEATURE: Laptop Keyboard & Mouse -> iPhone / iPad Card
+            GroupBox grpKvm = CreateCard("2. 노트북 키보드·마우스 → 아이폰 / 아이패드 입력 전달 (핵심 기능)", 10, y, 690, 232);
+
+            _lblBleStatus = new Label();
+            _lblBleStatus.Location = new Point(14, 24);
+            _lblBleStatus.Size = new Size(660, 22);
+            _lblBleStatus.ForeColor = Color.FromArgb(253, 224, 71);
+            _lblBleStatus.Text = "BLE 상태: 자동 시작 중...";
+            grpKvm.Controls.Add(_lblBleStatus);
+
+            _btnToggleIosControl = CreateButton("지금 폰/패드로 입력 전환 (Ctrl+Alt+S)", 14, 52, 260, 34, true);
+            _btnToggleIosControl.Click += delegate { SetIosControlMode(!_iosControlActive); };
+            grpKvm.Controls.Add(_btnToggleIosControl);
+
+            _btnBleToggle = CreateButton("BLE 송출 켜기", 282, 52, 130, 34, false);
+            _btnBleToggle.Click += OnBtnBleToggleClick;
+            grpKvm.Controls.Add(_btnBleToggle);
+
+            Label lblEdge = CreateLabel("화면 끝 이동 전환:", 422, 59, 118);
+            grpKvm.Controls.Add(lblEdge);
+
+            _cmbEdgeSwitch = new ComboBox();
+            _cmbEdgeSwitch.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbEdgeSwitch.Location = new Point(542, 55);
+            _cmbEdgeSwitch.Size = new Size(134, 26);
+            _cmbEdgeSwitch.BackColor = Color.FromArgb(31, 36, 48);
+            _cmbEdgeSwitch.ForeColor = Color.White;
+            _cmbEdgeSwitch.Items.AddRange(new object[]
+            {
+                "단축키만 사용",
+                "오른쪽 화면 끝",
+                "왼쪽 화면 끝",
+                "아래쪽 화면 끝",
+                "위쪽 화면 끝"
+            });
+            _cmbEdgeSwitch.SelectedIndex = 1; // Default: Right screen edge
+            _cmbEdgeSwitch.SelectedIndexChanged += delegate { _edgeMode = _cmbEdgeSwitch.SelectedIndex; };
+            grpKvm.Controls.Add(_cmbEdgeSwitch);
+
+            _chkCtrlToCmd = new CheckBox();
+            _chkCtrlToCmd.Text = "노트북 Ctrl+C/V/X/Z/A 단축키를 iOS용 Cmd(⌘)로 자동 변환";
+            _chkCtrlToCmd.Checked = true;
+            _chkCtrlToCmd.AutoSize = true;
+            _chkCtrlToCmd.Location = new Point(16, 95);
+            _chkCtrlToCmd.CheckedChanged += delegate
+            {
+                if (_bleServer != null) _bleServer.MapCtrlShortcutsToIosCmd = _chkCtrlToCmd.Checked;
+            };
+            grpKvm.Controls.Add(_chkCtrlToCmd);
+
+            Label lblHangul = CreateLabel("한/영 키 방식:", 435, 95, 92);
+            grpKvm.Controls.Add(lblHangul);
+
+            _cmbHangulKey = new ComboBox();
+            _cmbHangulKey.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbHangulKey.Location = new Point(530, 92);
+            _cmbHangulKey.Size = new Size(146, 26);
+            _cmbHangulKey.BackColor = Color.FromArgb(31, 36, 48);
+            _cmbHangulKey.ForeColor = Color.White;
+            _cmbHangulKey.Items.AddRange(new object[] { "Ctrl+Space (iOS 기본)", "CapsLock" });
+            _cmbHangulKey.SelectedIndex = 0;
+            _cmbHangulKey.SelectedIndexChanged += delegate
+            {
+                if (_bleServer != null) _bleServer.UseCtrlSpaceForHangulKey = (_cmbHangulKey.SelectedIndex == 0);
+            };
+            grpKvm.Controls.Add(_cmbHangulKey);
+
+            // Direct Korean/English text push box over Wi-Fi to Phone/Pad
+            Label lblDirect = CreateLabel("즉시 문장 전달:", 14, 130, 100);
+            grpKvm.Controls.Add(lblDirect);
+
+            _txtDirectSend = new TextBox();
+            _txtDirectSend.Location = new Point(116, 127);
+            _txtDirectSend.Size = new Size(440, 26);
+            _txtDirectSend.BackColor = Color.FromArgb(31, 36, 48);
+            _txtDirectSend.ForeColor = Color.White;
+            _txtDirectSend.BorderStyle = BorderStyle.FixedSingle;
+            _txtDirectSend.KeyDown += delegate(object s, KeyEventArgs ke)
+            {
+                if (ke.KeyCode == Keys.Enter)
+                {
+                    ke.SuppressKeyPress = true;
+                    SendDirectTextToIos();
+                }
+            };
+            grpKvm.Controls.Add(_txtDirectSend);
+
+            Button btnDirectSend = CreateButton("폰/패드로 입력", 564, 125, 112, 28, false);
+            btnDirectSend.Click += delegate { SendDirectTextToIos(); };
+            grpKvm.Controls.Add(btnDirectSend);
+
+            _lblControlModeBanner = new Label();
+            _lblControlModeBanner.Location = new Point(14, 164);
+            _lblControlModeBanner.Size = new Size(662, 56);
+            _lblControlModeBanner.TextAlign = ContentAlignment.MiddleCenter;
+            _lblControlModeBanner.BackColor = Color.FromArgb(31, 36, 48);
+            _lblControlModeBanner.ForeColor = Color.FromArgb(196, 203, 215);
+            _lblControlModeBanner.Text =
+                "현재 입력 대상: Windows 노트북  |  마우스를 화면 끝으로 밀거나 [Ctrl + Alt + S] 를 누르면 폰/패드로 전환!\r\n" +
+                "(아이패드는 블루투스 연결 즉시 커서 동작 / 아이폰에서 마우스 커서를 쓰려면 [설정 > 손쉬운 사용 > 터치 > AssistiveTouch] 켜기)";
+            grpKvm.Controls.Add(_lblControlModeBanner);
+
+            root.Controls.Add(grpKvm);
+            y += 240;
+
+            // 3. Dual Monitor Card
+            GroupBox grpMon = CreateCard("3. 듀얼 모니터 스트리밍 설정", 10, y, 690, 114);
+            Label lblMon = CreateLabel("전송할 모니터:", 14, 28, 95);
             grpMon.Controls.Add(lblMon);
 
             _cmbMonitors = new ComboBox();
             _cmbMonitors.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbMonitors.Location = new Point(112, 27);
-            _cmbMonitors.Size = new Size(330, 26);
+            _cmbMonitors.Location = new Point(112, 25);
+            _cmbMonitors.Size = new Size(345, 26);
             _cmbMonitors.BackColor = Color.FromArgb(31, 36, 48);
             _cmbMonitors.ForeColor = Color.White;
             _cmbMonitors.SelectedIndexChanged += delegate
@@ -189,21 +329,21 @@ namespace WinPadLinkHost
             };
             grpMon.Controls.Add(_cmbMonitors);
 
-            Button btnRefreshMon = CreateButton("모니터 새로고침", 450, 26, 95, 28, false);
+            Button btnRefreshMon = CreateButton("새로고침", 465, 24, 95, 28, false);
             btnRefreshMon.Click += delegate { RefreshMonitors(); BroadcastHostInfo(); };
             grpMon.Controls.Add(btnRefreshMon);
 
-            Button btnExtendGuide = CreateButton("화면 확장 안내", 552, 26, 100, 28, true);
+            Button btnExtendGuide = CreateButton("화면 확장 안내", 568, 24, 108, 28, false);
             btnExtendGuide.Click += delegate { ShowVirtualMonitorGuide(); };
             grpMon.Controls.Add(btnExtendGuide);
 
-            Label lblFps = CreateLabel("프레임(FPS):", 14, 74, 95);
+            Label lblFps = CreateLabel("프레임(FPS):", 14, 68, 95);
             grpMon.Controls.Add(lblFps);
 
             _cmbFps = new ComboBox();
             _cmbFps.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbFps.Location = new Point(112, 71);
-            _cmbFps.Size = new Size(120, 26);
+            _cmbFps.Location = new Point(112, 65);
+            _cmbFps.Size = new Size(125, 26);
             _cmbFps.BackColor = Color.FromArgb(31, 36, 48);
             _cmbFps.ForeColor = Color.White;
             _cmbFps.Items.AddRange(new object[] { "15 FPS (절전)", "30 FPS (권장)", "60 FPS (초고속)" });
@@ -217,13 +357,13 @@ namespace WinPadLinkHost
             };
             grpMon.Controls.Add(_cmbFps);
 
-            Label lblQual = CreateLabel("화질 / 해상도:", 255, 74, 95);
+            Label lblQual = CreateLabel("화질 / 해상도:", 255, 68, 95);
             grpMon.Controls.Add(lblQual);
 
             _cmbQuality = new ComboBox();
             _cmbQuality.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbQuality.Location = new Point(352, 71);
-            _cmbQuality.Size = new Size(300, 26);
+            _cmbQuality.Location = new Point(352, 65);
+            _cmbQuality.Size = new Size(324, 26);
             _cmbQuality.BackColor = Color.FromArgb(31, 36, 48);
             _cmbQuality.ForeColor = Color.White;
             _cmbQuality.Items.AddRange(new object[]
@@ -243,65 +383,22 @@ namespace WinPadLinkHost
             grpMon.Controls.Add(_cmbQuality);
 
             root.Controls.Add(grpMon);
-            y += 136;
+            y += 122;
 
-            // 3. Clipboard Card
-            GroupBox grpClip = CreateCard("3. 양방향 클립보드 공유 (텍스트 + 스크린샷/이미지)", 10, y, 665, 72);
+            // 4. Clipboard Card
+            GroupBox grpClip = CreateCard("4. 양방향 클립보드 공유 (텍스트 + 스크린샷/이미지)", 10, y, 690, 66);
             _chkAutoClipboard = new CheckBox();
             _chkAutoClipboard.Text = "Windows에서 복사(Ctrl+C) 시 연결된 iPhone/iPad로 즉시 자동 전송";
             _chkAutoClipboard.Checked = true;
             _chkAutoClipboard.AutoSize = true;
-            _chkAutoClipboard.Location = new Point(16, 30);
+            _chkAutoClipboard.Location = new Point(16, 28);
             grpClip.Controls.Add(_chkAutoClipboard);
 
-            Button btnPushClip = CreateButton("지금 클립보드 전송", 512, 26, 140, 30, false);
+            Button btnPushClip = CreateButton("지금 클립보드 전송", 536, 22, 140, 30, false);
             btnPushClip.Click += delegate { PushCurrentWindowsClipboard(true); };
             grpClip.Controls.Add(btnPushClip);
             root.Controls.Add(grpClip);
-            y += 82;
-
-            // 4. BLE HID Mouse & Keyboard Sharing Card
-            GroupBox grpBle = CreateCard("4. Windows 물리 마우스·키보드로 iPad/iPhone 직접 제어 (BLE HID)", 10, y, 665, 146);
-            _lblBleStatus = new Label();
-            _lblBleStatus.Location = new Point(14, 26);
-            _lblBleStatus.Size = new Size(635, 22);
-            _lblBleStatus.ForeColor = Color.FromArgb(253, 224, 71);
-            _lblBleStatus.Text = "상태: 비활성 (iPad/iPhone 자체 화면까지 PC 마우스·키보드로 제어하려면 시작하세요)";
-            grpBle.Controls.Add(_lblBleStatus);
-
-            _btnBleToggle = CreateButton("BLE 마우스·키보드 켜기", 14, 54, 175, 32, true);
-            _btnBleToggle.Click += OnBtnBleToggleClick;
-            grpBle.Controls.Add(_btnBleToggle);
-
-            _btnToggleIosControl = CreateButton("iOS로 입력 전환 (Ctrl+Alt+S)", 198, 54, 215, 32, false);
-            _btnToggleIosControl.Click += delegate { SetIosControlMode(!_iosControlActive); };
-            grpBle.Controls.Add(_btnToggleIosControl);
-
-            Label lblEdge = CreateLabel("화면 끝 자동전환:", 422, 61, 105);
-            grpBle.Controls.Add(lblEdge);
-
-            _cmbEdgeSwitch = new ComboBox();
-            _cmbEdgeSwitch.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbEdgeSwitch.Location = new Point(528, 57);
-            _cmbEdgeSwitch.Size = new Size(124, 26);
-            _cmbEdgeSwitch.BackColor = Color.FromArgb(31, 36, 48);
-            _cmbEdgeSwitch.ForeColor = Color.White;
-            _cmbEdgeSwitch.Items.AddRange(new object[] { "사용 안 함", "왼쪽 화면 끝", "오른쪽 화면 끝" });
-            _cmbEdgeSwitch.SelectedIndex = 0;
-            _cmbEdgeSwitch.SelectedIndexChanged += delegate { _edgeMode = _cmbEdgeSwitch.SelectedIndex; };
-            grpBle.Controls.Add(_cmbEdgeSwitch);
-
-            _lblControlModeBanner = new Label();
-            _lblControlModeBanner.Location = new Point(14, 96);
-            _lblControlModeBanner.Size = new Size(638, 38);
-            _lblControlModeBanner.TextAlign = ContentAlignment.MiddleCenter;
-            _lblControlModeBanner.BackColor = Color.FromArgb(31, 36, 48);
-            _lblControlModeBanner.ForeColor = Color.FromArgb(156, 163, 175);
-            _lblControlModeBanner.Text = "현재 입력 대상: Windows 노트북  |  단축키 [Ctrl + Alt + S] 로 언제든 Windows ↔ iOS 전환";
-            grpBle.Controls.Add(_lblControlModeBanner);
-
-            root.Controls.Add(grpBle);
-            y += 156;
+            y += 74;
 
             // 5. Log Box
             _txtLog = new TextBox();
@@ -309,12 +406,32 @@ namespace WinPadLinkHost
             _txtLog.ReadOnly = true;
             _txtLog.ScrollBars = ScrollBars.Vertical;
             _txtLog.Location = new Point(10, y);
-            _txtLog.Size = new Size(665, 118);
+            _txtLog.Size = new Size(690, 128);
             _txtLog.BackColor = Color.FromArgb(12, 14, 20);
             _txtLog.ForeColor = Color.FromArgb(156, 163, 175);
             _txtLog.BorderStyle = BorderStyle.FixedSingle;
             _txtLog.Font = new Font("Consolas", 9.0f);
             root.Controls.Add(_txtLog);
+        }
+
+        private void SendDirectTextToIos()
+        {
+            string text = _txtDirectSend.Text;
+            if (string.IsNullOrEmpty(text)) return;
+
+            if (_wsServer.ClientCount > 0)
+            {
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "pc_text_input";
+                msg["text"] = text;
+                _wsServer.BroadcastText(JsonHelper.Serialize(msg));
+                AppendLog(string.Format("[노트북 → 폰/패드] 텍스트 입력 전달 ({0}자)", text.Length));
+            }
+            else
+            {
+                AppendLog("[알림] Wi-Fi로 연결된 폰/패드 앱이 없습니다. (블루투스 연결 시에는 Ctrl+Alt+S 전환 후 바로 타이핑하세요)");
+            }
+            _txtDirectSend.Clear();
         }
 
         private GroupBox CreateCard(string title, int x, int y, int w, int h)
@@ -367,7 +484,7 @@ namespace WinPadLinkHost
                 if (prev >= 0 && prev < _cmbMonitors.Items.Count)
                     _cmbMonitors.SelectedIndex = prev;
                 else
-                    _cmbMonitors.SelectedIndex = _cmbMonitors.Items.Count > 1 ? 1 : 0; // Default to secondary extended display if present!
+                    _cmbMonitors.SelectedIndex = _cmbMonitors.Items.Count > 1 ? 1 : 0;
             }
         }
 
@@ -375,7 +492,7 @@ namespace WinPadLinkHost
         {
             List<string> ips = GetLocalIPv4Addresses();
             string ipList = ips.Count > 0 ? string.Join("  /  ", ips.ToArray()) : "네트워크 연결 확인 필요";
-            _lblIpInfo.Text = string.Format("PC 이름: {0}   |   포트: {1}\r\niOS 앱 연결 주소: {2}", Environment.MachineName, ServerPort, ipList);
+            _lblIpInfo.Text = string.Format("블루투스 & PC 이름: {0}   |   포트: {1}\r\niOS 앱 연결 주소: {2}", Environment.MachineName, ServerPort, ipList);
         }
 
         private static List<string> GetLocalIPv4Addresses()
@@ -408,11 +525,12 @@ namespace WinPadLinkHost
 
         private void OnUiTimerTick(object sender, EventArgs e)
         {
-            int clients = _wsServer.ClientCount;
+            int wsClients = _wsServer.ClientCount;
+            int bleClients = _bleServer.SubscribedCount;
             int fps = _streamer.MeasuredFps;
-            _lblClientStatus.Text = clients > 0
-                ? string.Format("연결된 iOS 기기: {0}대   |   실시간 스트리밍: {1} FPS", clients, fps)
-                : "연결된 iOS 기기: 0대 (iPhone/iPad 앱에서 이 PC를 선택하세요)";
+            _lblClientStatus.Text = string.Format(
+                "Wi-Fi 연결 기기: {0}대 ({1} FPS)   |   블루투스(BLE HID) 연결 기기: {2}대",
+                wsClients, fps, bleClients);
         }
 
         private async void OnBtnBleToggleClick(object sender, EventArgs e)
@@ -430,16 +548,17 @@ namespace WinPadLinkHost
                     }
                     else
                     {
-                        _btnBleToggle.Text = "BLE 마우스·키보드 끄기";
+                        _btnBleToggle.Text = "BLE 송출 끄기";
                         _btnBleToggle.BackColor = Color.FromArgb(185, 28, 28);
                     }
                 }
                 else
                 {
-                    SetIosControlMode(false);
+                    if (_iosControlActive && _wsServer.ClientCount == 0)
+                        SetIosControlMode(false);
                     _bleServer.Stop();
-                    _btnBleToggle.Text = "BLE 마우스·키보드 켜기";
-                    _btnBleToggle.BackColor = Color.FromArgb(37, 99, 235);
+                    _btnBleToggle.Text = "BLE 송출 켜기";
+                    _btnBleToggle.BackColor = Color.FromArgb(38, 43, 56);
                 }
             }
             finally
@@ -448,23 +567,37 @@ namespace WinPadLinkHost
             }
         }
 
+        private bool HasAnyTargetDevice()
+        {
+            return (_bleServer.IsAdvertising && _bleServer.SubscribedCount > 0) || (_wsServer.ClientCount > 0);
+        }
+
         private void SetIosControlMode(bool active)
         {
-            if (active && !_bleServer.IsAdvertising)
+            if (active && !_bleServer.IsAdvertising && _wsServer.ClientCount == 0)
             {
-                AppendLog("[알림] 먼저 'BLE 마우스·키보드 켜기'를 누르고 iOS 블루투스에서 이 PC를 연결해 주세요.");
+                AppendLog("[알림] 연결된 폰/패드가 없습니다. 블루투스에서 이 PC를 페어링하거나 WinPadLink iOS 앱을 연결해 주세요.");
                 return;
             }
 
             if (_iosControlActive == active) return;
             _iosControlActive = active;
 
+            Rectangle primary = Screen.PrimaryScreen.Bounds;
+            int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+            int vy = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+            int vw = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
+            int vh = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+
             if (active)
             {
-                Rectangle primary = Screen.PrimaryScreen.Bounds;
                 _anchorX = primary.Left + primary.Width / 2;
                 _anchorY = primary.Top + primary.Height / 2;
-                _virtualIosX = (_edgeMode == 1) ? 1150 : (_edgeMode == 2 ? 50 : 600);
+
+                // Place virtual iOS cursor near entry edge so moving back immediately returns to Windows
+                _virtualIosX = (_edgeMode == 1) ? 40 : (_edgeMode == 2 ? 960 : 500);
+                _virtualIosY = (_edgeMode == 3) ? 40 : (_edgeMode == 4 ? 760 : 400);
+
                 _recenteringCursor = true;
                 NativeMethods.SetCursorPos(_anchorX, _anchorY);
                 _recenteringCursor = false;
@@ -472,37 +605,47 @@ namespace WinPadLinkHost
             else
             {
                 _bleServer.ReleaseAllInputs();
-                if (_edgeMode == 1)
-                {
-                    int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
-                    _recenteringCursor = true;
-                    NativeMethods.SetCursorPos(vx + 20, _anchorY);
-                    _recenteringCursor = false;
-                }
-                else if (_edgeMode == 2)
-                {
-                    int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
-                    int vw = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
-                    _recenteringCursor = true;
-                    NativeMethods.SetCursorPos(vx + vw - 25, _anchorY);
-                    _recenteringCursor = false;
-                }
+                _recenteringCursor = true;
+                if (_edgeMode == 1) NativeMethods.SetCursorPos(vx + vw - 24, _anchorY);
+                else if (_edgeMode == 2) NativeMethods.SetCursorPos(vx + 24, _anchorY);
+                else if (_edgeMode == 3) NativeMethods.SetCursorPos(_anchorX, vy + vh - 24);
+                else if (_edgeMode == 4) NativeMethods.SetCursorPos(_anchorX, vy + 24);
+                _recenteringCursor = false;
+            }
+
+            // Notify connected Wi-Fi iOS app of control state change
+            if (_wsServer.ClientCount > 0)
+            {
+                Dictionary<string, object> stateMsg = new Dictionary<string, object>();
+                stateMsg["type"] = "pc_control_state";
+                stateMsg["active"] = active;
+                _wsServer.BroadcastText(JsonHelper.Serialize(stateMsg));
             }
 
             SafeInvoke(delegate
             {
                 if (_iosControlActive)
                 {
+                    _btnToggleIosControl.Text = "Windows로 입력 복귀 (Ctrl+Alt+S)";
+                    _btnToggleIosControl.BackColor = Color.FromArgb(21, 128, 61);
                     _lblControlModeBanner.BackColor = Color.FromArgb(22, 101, 52);
                     _lblControlModeBanner.ForeColor = Color.White;
-                    _lblControlModeBanner.Text = "★ 현재 입력 대상: iPad / iPhone (BLE 전송 중)  —  복귀: [Ctrl + Alt + S] 또는 반대쪽 화면 끝 이동";
-                    AppendLog("입력 대상 전환 -> iPad/iPhone (BLE HID)");
+                    _lblControlModeBanner.Text =
+                        "★ 현재 입력 대상: iPhone / iPad (노트북 마우스·키보드 전달 중!)\r\n" +
+                        "복귀 방법: 반대쪽 화면 끝으로 마우스를 이동하거나 단축키 [Ctrl + Alt + S] 입력";
+                    _overlayForm.ShowBanner(null);
+                    AppendLog("입력 대상 전환 -> iPhone / iPad (노트북 키보드·마우스 전달 시작)");
                 }
                 else
                 {
+                    _btnToggleIosControl.Text = "지금 폰/패드로 입력 전환 (Ctrl+Alt+S)";
+                    _btnToggleIosControl.BackColor = Color.FromArgb(37, 99, 235);
                     _lblControlModeBanner.BackColor = Color.FromArgb(31, 36, 48);
-                    _lblControlModeBanner.ForeColor = Color.FromArgb(156, 163, 175);
-                    _lblControlModeBanner.Text = "현재 입력 대상: Windows 노트북  |  단축키 [Ctrl + Alt + S] 로 언제든 Windows ↔ iOS 전환";
+                    _lblControlModeBanner.ForeColor = Color.FromArgb(196, 203, 215);
+                    _lblControlModeBanner.Text =
+                        "현재 입력 대상: Windows 노트북  |  마우스를 화면 끝으로 밀거나 [Ctrl + Alt + S] 를 누르면 폰/패드로 전환!\r\n" +
+                        "(아이패드는 블루투스 연결 즉시 커서 동작 / 아이폰에서 마우스 커서를 쓰려면 [설정 > 손쉬운 사용 > 터치 > AssistiveTouch] 켜기)";
+                    _overlayForm.Hide();
                     AppendLog("입력 대상 복귀 -> Windows 노트북");
                 }
             });
@@ -544,15 +687,20 @@ namespace WinPadLinkHost
 
                 if (!_iosControlActive)
                 {
-                    if (msg == NativeMethods.WM_MOUSEMOVE && _edgeMode != 0 && _bleServer.IsAdvertising && _bleServer.SubscribedCount > 0)
+                    if (msg == NativeMethods.WM_MOUSEMOVE && _edgeMode != 0 && HasAnyTargetDevice())
                     {
                         int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+                        int vy = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
                         int vw = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
-                        if (_edgeMode == 1 && info.pt.x <= vx + 1)
-                        {
-                            BeginInvoke((MethodInvoker)delegate { SetIosControlMode(true); });
-                        }
-                        else if (_edgeMode == 2 && info.pt.x >= vx + vw - 2)
+                        int vh = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+
+                        bool hitEdge =
+                            (_edgeMode == 1 && info.pt.x >= vx + vw - 2) ||
+                            (_edgeMode == 2 && info.pt.x <= vx + 1) ||
+                            (_edgeMode == 3 && info.pt.y >= vy + vh - 2) ||
+                            (_edgeMode == 4 && info.pt.y <= vy + 1);
+
+                        if (hitEdge)
                         {
                             BeginInvoke((MethodInvoker)delegate { SetIosControlMode(true); });
                         }
@@ -560,7 +708,7 @@ namespace WinPadLinkHost
                     return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                 }
 
-                // Active BLE iOS Control Mode: capture & forward!
+                // Active Laptop -> Phone/Pad forwarding mode!
                 if (msg == NativeMethods.WM_MOUSEMOVE)
                 {
                     if (_recenteringCursor)
@@ -570,15 +718,38 @@ namespace WinPadLinkHost
                     int dy = info.pt.y - _anchorY;
                     if (dx != 0 || dy != 0)
                     {
+                        // 1) Forward over BLE HID (system-wide iOS/iPadOS cursor)
                         _bleServer.HandleWindowsMouseMove(dx, dy);
-                        _virtualIosX += dx;
 
-                        if ((_edgeMode == 1 && _virtualIosX > 1200) || (_edgeMode == 2 && _virtualIosX < 0))
+                        // 2) Update virtual position & check opposite-edge return back to Windows
+                        _virtualIosX += dx;
+                        _virtualIosY += dy;
+
+                        bool returnToWindows =
+                            (_edgeMode == 1 && _virtualIosX < 0) ||
+                            (_edgeMode == 2 && _virtualIosX > 1000) ||
+                            (_edgeMode == 3 && _virtualIosY < 0) ||
+                            (_edgeMode == 4 && _virtualIosY > 800);
+
+                        if (returnToWindows)
                         {
                             BeginInvoke((MethodInvoker)delegate { SetIosControlMode(false); });
                             return (IntPtr)1;
                         }
-                        _virtualIosX = Math.Max(0, Math.Min(1200, _virtualIosX));
+
+                        _virtualIosX = Math.Max(0, Math.Min(1000, _virtualIosX));
+                        _virtualIosY = Math.Max(0, Math.Min(800, _virtualIosY));
+
+                        // 3) Forward over Wi-Fi WebSocket to WinPadLink iOS app
+                        if (_wsServer.ClientCount > 0)
+                        {
+                            string json = string.Format(
+                                "{{\"type\":\"pc_mouse_move\",\"dx\":{0},\"dy\":{1},\"nx\":{2},\"ny\":{3}}}",
+                                dx, dy,
+                                (_virtualIosX / 1000.0).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
+                                (_virtualIosY / 800.0).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
+                            _wsServer.BroadcastText(json);
+                        }
 
                         _recenteringCursor = true;
                         NativeMethods.SetCursorPos(_anchorX, _anchorY);
@@ -586,20 +757,35 @@ namespace WinPadLinkHost
                     }
                     return (IntPtr)1;
                 }
-                else if (msg == NativeMethods.WM_LBUTTONDOWN) { _bleServer.HandleWindowsMouseButton(1, true); return (IntPtr)1; }
-                else if (msg == NativeMethods.WM_LBUTTONUP) { _bleServer.HandleWindowsMouseButton(1, false); return (IntPtr)1; }
-                else if (msg == NativeMethods.WM_RBUTTONDOWN) { _bleServer.HandleWindowsMouseButton(2, true); return (IntPtr)1; }
-                else if (msg == NativeMethods.WM_RBUTTONUP) { _bleServer.HandleWindowsMouseButton(2, false); return (IntPtr)1; }
-                else if (msg == NativeMethods.WM_MBUTTONDOWN) { _bleServer.HandleWindowsMouseButton(4, true); return (IntPtr)1; }
-                else if (msg == NativeMethods.WM_MBUTTONUP) { _bleServer.HandleWindowsMouseButton(4, false); return (IntPtr)1; }
+                else if (msg == NativeMethods.WM_LBUTTONDOWN) { ForwardMouseButton(1, "left", true); return (IntPtr)1; }
+                else if (msg == NativeMethods.WM_LBUTTONUP) { ForwardMouseButton(1, "left", false); return (IntPtr)1; }
+                else if (msg == NativeMethods.WM_RBUTTONDOWN) { ForwardMouseButton(2, "right", true); return (IntPtr)1; }
+                else if (msg == NativeMethods.WM_RBUTTONUP) { ForwardMouseButton(2, "right", false); return (IntPtr)1; }
+                else if (msg == NativeMethods.WM_MBUTTONDOWN) { ForwardMouseButton(4, "middle", true); return (IntPtr)1; }
+                else if (msg == NativeMethods.WM_MBUTTONUP) { ForwardMouseButton(4, "middle", false); return (IntPtr)1; }
                 else if (msg == NativeMethods.WM_MOUSEWHEEL)
                 {
                     short wheel = unchecked((short)((info.mouseData >> 16) & 0xFFFF));
                     _bleServer.HandleWindowsMouseWheel(wheel);
+                    if (_wsServer.ClientCount > 0)
+                    {
+                        _wsServer.BroadcastText(string.Format("{{\"type\":\"pc_mouse_wheel\",\"dy\":{0}}}", (int)wheel));
+                    }
                     return (IntPtr)1;
                 }
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private void ForwardMouseButton(int bleBit, string name, bool down)
+        {
+            _bleServer.HandleWindowsMouseButton(bleBit, down);
+            if (_wsServer.ClientCount > 0)
+            {
+                _wsServer.BroadcastText(string.Format(
+                    "{{\"type\":\"pc_mouse_btn\",\"button\":\"{0}\",\"down\":{1}}}",
+                    name, down ? "true" : "false"));
+            }
         }
 
         private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -613,10 +799,12 @@ namespace WinPadLinkHost
 
                 if (kb.vkCode == 0xA2 || kb.vkCode == 0xA3 || kb.vkCode == 0x11) _ctrlHeld = down;
                 if (kb.vkCode == 0xA4 || kb.vkCode == 0xA5 || kb.vkCode == 0x12) _altHeld = down;
+                if (kb.vkCode == 0xA0 || kb.vkCode == 0xA1 || kb.vkCode == 0x10) _shiftHeld = down;
+                if (kb.vkCode == 0x5B || kb.vkCode == 0x5C) _winHeld = down;
 
                 if (_iosControlActive)
                 {
-                    // Allow Ctrl+Alt+S to exit iOS Control Mode cleanly!
+                    // Ctrl+Alt+S exits iOS Control Mode back to Windows
                     if (down && _ctrlHeld && _altHeld && kb.vkCode == 0x53)
                     {
                         BeginInvoke((MethodInvoker)delegate { SetIosControlMode(false); });
@@ -625,7 +813,24 @@ namespace WinPadLinkHost
 
                     if (down || up)
                     {
+                        // 1) Forward over BLE HID (system-wide iOS/iPadOS keyboard)
                         _bleServer.HandleWindowsKey(kb.vkCode, down);
+
+                        // 2) Forward over Wi-Fi WebSocket to WinPadLink iOS app
+                        if (_wsServer.ClientCount > 0)
+                        {
+                            Dictionary<string, object> kmsg = new Dictionary<string, object>();
+                            kmsg["type"] = "pc_key";
+                            kmsg["vk"] = (int)kb.vkCode;
+                            kmsg["down"] = down;
+                            kmsg["ctrl"] = _ctrlHeld;
+                            kmsg["alt"] = _altHeld;
+                            kmsg["shift"] = _shiftHeld;
+                            kmsg["win"] = _winHeld;
+                            string ch = BleHidServer.VkToKeyLabel(kb.vkCode, _shiftHeld);
+                            if (ch != null) kmsg["char"] = ch;
+                            _wsServer.BroadcastText(JsonHelper.Serialize(kmsg));
+                        }
                     }
                     return (IntPtr)1;
                 }
@@ -681,7 +886,7 @@ namespace WinPadLinkHost
                         {
                             using (MemoryStream ms = new MemoryStream())
                             {
-                                ms.WriteByte(0x02); // 0x02 = Clipboard PNG image
+                                ms.WriteByte(0x02);
                                 img.Save(ms, ImageFormat.Png);
                                 byte[] packet = ms.ToArray();
                                 _wsServer.BroadcastBinaryReliable(packet);
@@ -701,7 +906,7 @@ namespace WinPadLinkHost
         {
             SafeInvoke(delegate
             {
-                AppendLog("iOS 기기 연결됨: " + client.RemoteAddress);
+                AppendLog("iOS 기기 Wi-Fi 연결됨: " + client.RemoteAddress);
                 BroadcastHostInfo();
             });
         }
@@ -710,7 +915,7 @@ namespace WinPadLinkHost
         {
             SafeInvoke(delegate
             {
-                AppendLog("iOS 기기 연결 해제됨: " + client.RemoteAddress);
+                AppendLog("iOS 기기 Wi-Fi 연결 해제됨: " + client.RemoteAddress);
             });
         }
 
@@ -732,10 +937,13 @@ namespace WinPadLinkHost
             Rectangle cur = _streamer.GetCurrentMonitorBounds();
             Dictionary<string, object> info = new Dictionary<string, object>();
             info["type"] = "host_info";
+            info["version"] = AppVersion.Current;
             info["pcName"] = Environment.MachineName;
             info["activeMonitor"] = _streamer.MonitorIndex;
             info["width"] = cur.Width;
             info["height"] = cur.Height;
+            info["iosControlActive"] = _iosControlActive;
+            info["bleConnected"] = _bleServer.SubscribedCount;
             info["monitors"] = monList;
             _wsServer.BroadcastText(JsonHelper.Serialize(info));
         }
@@ -746,7 +954,12 @@ namespace WinPadLinkHost
             if (msg == null) return;
 
             string type = JsonHelper.GetString(msg, "type", "");
-            if (type == "mouse_abs")
+            if (type == "request_ios_control")
+            {
+                int active = JsonHelper.GetInt(msg, "active", 1);
+                SafeInvoke(delegate { SetIosControlMode(active != 0); });
+            }
+            else if (type == "mouse_abs")
             {
                 double x = JsonHelper.GetDouble(msg, "x", 0.5);
                 double y = JsonHelper.GetDouble(msg, "y", 0.5);
@@ -839,7 +1052,7 @@ namespace WinPadLinkHost
         private void OnWsBinaryMessage(WsClient client, byte[] data)
         {
             if (data == null || data.Length <= 1) return;
-            if (data[0] == 0x02) // Clipboard image from iOS
+            if (data[0] == 0x02)
             {
                 SafeInvoke(delegate
                 {
@@ -882,7 +1095,7 @@ namespace WinPadLinkHost
                 "노트북에 물리 모니터가 1개뿐일 때 화면 '복제'가 아닌 진짜 '확장(보조 모니터)'으로 쓰려면 Windows에 가상 디스플레이가 있어야 합니다.\n\n" +
                 "1) 오픈소스 'Virtual-Display-Driver (VDD)' 또는 'usbmmidd'를 설치하면 Windows에 가상 모니터 2번이 생성됩니다.\n" +
                 "2) Windows 디스플레이 설정에서 [디스플레이 확장]으로 설정한 뒤,\n" +
-                "3) 이 프로그램의 [모니터 새로고침]을 누르고 '모니터 2 (확장/보조 모니터)'를 선택하면 아이패드/아이폰이 독립된 확장 모니터로 동작합니다!\n\n" +
+                "3) 이 프로그램의 [새로고침]을 누르고 '모니터 2 (확장/보조 모니터)'를 선택하면 아이패드/아이폰이 독립된 확장 모니터로 동작합니다!\n\n" +
                 "지금 Windows 디스플레이 설정 창을 여시겠습니까?";
             if (MessageBox.Show(msg, "듀얼 모니터 화면 확장 안내", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
             {

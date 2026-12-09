@@ -7,29 +7,36 @@ struct ContentView: View {
     @State private var showConnectSheet: Bool = false
 
     var body: some View {
-        ZStack {
-            Color(red: 0.05, green: 0.06, blue: 0.09)
-                .ignoresSafeArea()
+        GeometryReader { fullGeo in
+            ZStack {
+                Color(red: 0.05, green: 0.06, blue: 0.09)
+                    .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                if !isMonitorFullscreen {
-                    topHeaderBar
-                }
+                VStack(spacing: 0) {
+                    if !isMonitorFullscreen {
+                        topHeaderBar
+                    }
 
-                Group {
-                    switch selectedTab {
-                    case 0:
-                        MonitorView(isFullscreen: $isMonitorFullscreen, showConnectSheet: $showConnectSheet)
-                    case 1:
-                        TrackpadKeyboardView(showConnectSheet: $showConnectSheet)
-                    default:
-                        ClipboardView(showConnectSheet: $showConnectSheet)
+                    Group {
+                        switch selectedTab {
+                        case 0:
+                            MonitorView(isFullscreen: $isMonitorFullscreen, showConnectSheet: $showConnectSheet)
+                        case 1:
+                            TrackpadKeyboardView(showConnectSheet: $showConnectSheet)
+                        default:
+                            ClipboardView(showConnectSheet: $showConnectSheet)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if !isMonitorFullscreen {
+                        bottomTabBar
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if !isMonitorFullscreen {
-                    bottomTabBar
+                // Live Laptop Mouse Pointer Overlay inside the app when Laptop -> iOS Control is active
+                if connection.isConnected && connection.pcControlActive {
+                    laptopCursorOverlay(in: fullGeo.size)
                 }
             }
         }
@@ -46,8 +53,30 @@ struct ContentView: View {
         }
     }
 
+    private func laptopCursorOverlay(in size: CGSize) -> some View {
+        let x = CGFloat(connection.remoteCursorNormX) * size.width
+        let y = CGFloat(connection.remoteCursorNormY) * size.height
+
+        return ZStack {
+            Circle()
+                .fill(connection.remoteCursorPressed ? Color.green.opacity(0.65) : Color.white.opacity(0.28))
+                .frame(width: connection.remoteCursorPressed ? 34 : 26, height: connection.remoteCursorPressed ? 34 : 26)
+                .overlay(
+                    Circle()
+                        .stroke(Color.green, lineWidth: 2)
+                )
+                .shadow(color: .black.opacity(0.6), radius: 4)
+        }
+        .position(x: x, y: y)
+        .allowsHitTesting(false)
+    }
+
+    private var appVersionString: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+    }
+
     private var topHeaderBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Circle()
                 .fill(connection.isConnected ? Color.green : Color.orange)
                 .frame(width: 9, height: 9)
@@ -57,7 +86,23 @@ struct ContentView: View {
                 .foregroundColor(.white)
                 .lineLimit(1)
 
-            if connection.isConnected {
+            Text("v\(appVersionString)")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.white.opacity(0.10))
+                .foregroundColor(.gray)
+                .cornerRadius(4)
+
+            if connection.pcControlActive {
+                Text("노트북 입력 수신 중")
+                    .font(.system(size: 11, weight: .bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.85))
+                    .foregroundColor(.white)
+                    .cornerRadius(6)
+            } else if connection.isConnected {
                 Text("\(connection.fps) FPS · \(connection.latencyMs)ms")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundColor(.gray)
@@ -88,7 +133,7 @@ struct ContentView: View {
     private var bottomTabBar: some View {
         HStack(spacing: 0) {
             tabButton(index: 0, icon: "display.2", title: "듀얼 모니터")
-            tabButton(index: 1, icon: "hand.point.up.left.fill", title: "트랙패드·키보드")
+            tabButton(index: 1, icon: "keyboard.fill", title: "키보드·마우스")
             tabButton(index: 2, icon: "doc.on.clipboard.fill", title: "클립보드")
         }
         .padding(.top, 6)

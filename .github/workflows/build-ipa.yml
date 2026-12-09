@@ -16,6 +16,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read target version
+        id: ver
+        run: |
+          if [ -f VERSION.txt ]; then
+            V=$(tr -d ' \r\n' < VERSION.txt)
+          else
+            V="1.1.0"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Building version: v$V"
+
       - name: Ensure XcodeGen is installed
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
@@ -35,36 +46,40 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             DEVELOPMENT_TEAM=""
 
-      - name: Package WinPadLink.ipa for SideStore
+      - name: Package versioned IPA for SideStore
         run: |
-          rm -rf Payload WinPadLink.ipa
+          V="${{ steps.ver.outputs.version }}"
+          IPA_NAME="WinPadLink_v${V}.ipa"
+          rm -rf Payload "$IPA_NAME"
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/WinPadLink.app Payload/
           chmod +x Payload/WinPadLink.app/WinPadLink
-          zip -qry WinPadLink.ipa Payload
-          ls -lh WinPadLink.ipa
+          zip -qry "$IPA_NAME" Payload
+          ls -lh "$IPA_NAME"
 
-      - name: Upload WinPadLink.ipa Artifact
+      - name: Upload Versioned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WinPadLink-IPA
-          path: WinPadLink.ipa
+          name: WinPadLink-IPA-v${{ steps.ver.outputs.version }}
+          path: WinPadLink_v${{ steps.ver.outputs.version }}.ipa
           if-no-files-found: error
 
-      - name: Publish WinPadLink.ipa to GitHub Releases
+      - name: Publish Versioned GitHub Release (Non-Overwriting Tag)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: "WinPadLink Latest IPA (SideStore)"
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: "WinPadLink v${{ steps.ver.outputs.version }} (SideStore IPA)"
           body: |
-            SideStore 설치용 무서명 `WinPadLink.ipa` 빌드 파일입니다.
-            1. iPhone / iPad에서 아래 `WinPadLink.ipa`를 다운로드합니다.
-            2. **SideStore** 앱의 **My Apps → (+)** 버튼을 눌러 다운로드한 `WinPadLink.ipa`를 선택해 설치합니다.
-            3. Windows 노트북에서는 `windows/WinPadLinkHost.exe`를 실행합니다.
-          files: WinPadLink.ipa
+            SideStore 설치용 무서명 **`WinPadLink_v${{ steps.ver.outputs.version }}.ipa`** 버전별 릴리스입니다.
+            (이전 버전의 릴리스와 파일도 덮어쓰지 않고 Releases 목록에 그대로 보존됩니다.)
+            1. iPhone / iPad에서 아래 `WinPadLink_v${{ steps.ver.outputs.version }}.ipa`를 다운로드합니다.
+            2. **SideStore → My Apps → (+)** 버튼으로 설치합니다.
+            3. Windows 노트북에서는 동일 버전 폴더(`releases/v${{ steps.ver.outputs.version }}/`)의 `WinPadLinkHost_v${{ steps.ver.outputs.version }}.exe`를 실행합니다.
+          files: WinPadLink_v${{ steps.ver.outputs.version }}.ipa
           make_latest: true

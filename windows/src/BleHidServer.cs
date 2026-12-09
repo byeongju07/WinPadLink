@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
@@ -48,8 +49,13 @@ namespace WinPadLinkHost
         private static readonly Guid UuidHidInformation = new Guid("00002A4A-0000-1000-8000-00805F9B34FB");
         private static readonly Guid UuidHidControlPoint = new Guid("00002A4C-0000-1000-8000-00805F9B34FB");
         private static readonly Guid UuidReport = new Guid("00002A4D-0000-1000-8000-00805F9B34FB");
+        private static readonly Guid UuidBootKeyboardInput = new Guid("00002A22-0000-1000-8000-00805F9B34FB");
+        private static readonly Guid UuidBootKeyboardOutput = new Guid("00002A32-0000-1000-8000-00805F9B34FB");
+        private static readonly Guid UuidBootMouseInput = new Guid("00002A33-0000-1000-8000-00805F9B34FB");
         private static readonly Guid UuidReportReference = new Guid("00002908-0000-1000-8000-00805F9B34FB");
+        private static readonly Guid UuidBatteryLevel = new Guid("00002A19-0000-1000-8000-00805F9B34FB");
 
+        // Composite HID Report Map: Keyboard (Input + LED Output, Report ID 1) + Mouse (Buttons + X/Y/Wheel, Report ID 2)
         private static readonly byte[] HidReportDescriptor = new byte[]
         {
             // Keyboard (Report ID 1)
@@ -64,10 +70,19 @@ namespace WinPadLinkHost
             0x25, 0x01,       //   Logical Maximum (1)
             0x75, 0x01,       //   Report Size (1)
             0x95, 0x08,       //   Report Count (8)
-            0x81, 0x02,       //   Input (Data, Variable, Absolute)
+            0x81, 0x02,       //   Input (Data, Variable, Absolute) - Modifier byte
             0x95, 0x01,       //   Report Count (1)
             0x75, 0x08,       //   Report Size (8)
-            0x81, 0x01,       //   Input (Constant)
+            0x81, 0x01,       //   Input (Constant) - Reserved byte
+            0x95, 0x05,       //   Report Count (5)
+            0x75, 0x01,       //   Report Size (1)
+            0x05, 0x08,       //   Usage Page (LEDs)
+            0x19, 0x01,       //   Usage Minimum (Num Lock)
+            0x29, 0x05,       //   Usage Maximum (Kana)
+            0x91, 0x02,       //   Output (Data, Variable, Absolute) - LED report
+            0x95, 0x01,       //   Report Count (1)
+            0x75, 0x03,       //   Report Size (3)
+            0x91, 0x01,       //   Output (Constant) - LED padding
             0x95, 0x06,       //   Report Count (6)
             0x75, 0x08,       //   Report Size (8)
             0x15, 0x00,       //   Logical Minimum (0)
@@ -75,7 +90,7 @@ namespace WinPadLinkHost
             0x05, 0x07,       //   Usage Page (Key Codes)
             0x19, 0x00,       //   Usage Minimum (0)
             0x29, 0x65,       //   Usage Maximum (101)
-            0x81, 0x00,       //   Input (Data, Array)
+            0x81, 0x00,       //   Input (Data, Array) - 6 Key array
             0xC0,             // End Collection
 
             // Mouse (Report ID 2)
@@ -109,15 +124,24 @@ namespace WinPadLinkHost
             0xC0              // End Collection
         };
 
-        private GattServiceProvider _provider;
+        private GattServiceProvider _hidProvider;
+        private GattServiceProvider _batteryProvider;
         private GattLocalCharacteristic _keyboardReportChar;
         private GattLocalCharacteristic _mouseReportChar;
+        private GattLocalCharacteristic _bootKeyboardInputChar;
+        private GattLocalCharacteristic _bootMouseInputChar;
+
         private byte _protocolMode = 0x01;
+        private byte _ledState = 0x00;
         private byte _modifierState = 0x00;
         private byte _mouseButtons = 0x00;
         private readonly List<byte> _pressedKeys = new List<byte>();
         private readonly object _stateLock = new object();
         private bool _isAdvertising = false;
+
+        // User-friendly mapping options for Windows -> iPhone/iPad
+        public volatile bool MapCtrlShortcutsToIosCmd = true;
+        public volatile bool UseCtrlSpaceForHangulKey = true;
 
         public Action<string> OnStatusChanged;
 
@@ -135,22 +159,44 @@ namespace WinPadLinkHost
 
         public async Task<string> StartAsync()
         {
-            if (_isAdvertising) return "이미 BLE HID 광고가 실행 중입니다.";
+            if (_isAdvertising) return null;
 
             BluetoothAdapter adapter = await BluetoothAdapter.GetDefaultAsync().ToTask();
             if (adapter == null)
-                return "블루투스 어댑터를 찾을 수 없습니다. 블루투스가 켜져 있는지 확인하세요.";
+                return "블루투스 어댑터를 찾을 수 없습니다. 노트북 블루투스를 켜주세요.";
             if (!adapter.IsPeripheralRoleSupported)
-                return "이 PC의 블루투스 어댑터는 BLE Peripheral(HID 에뮬레이션) 역할을 지원하지 않습니다.";
+                return "이 노트북의 블루투스 어댑터는 BLE Peripheral(HID 전송) 기능을 지원하지 않습니다.";
 
+            // 1. Start Battery Service (0x180F) — required/expected by iOS/iPadOS for BLE HID devices
+            try
+            {
+                GattServiceProviderResult batSvc = await GattServiceProvider.CreateAsync(GattServiceUuids.Battery).ToTask();
+                if (batSvc.Error == BluetoothError.Success)
+                {
+                    _batteryProvider = batSvc.ServiceProvider;
+                    GattLocalCharacteristicParameters batParams = new GattLocalCharacteristicParameters();
+                    batParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify;
+                    batParams.ReadProtectionLevel = GattProtectionLevel.Plain;
+                    batParams.StaticValue = (new byte[] { 100 }).ToWinRtBuffer();
+                    await _batteryProvider.Service.CreateCharacteristicAsync(UuidBatteryLevel, batParams).ToTask();
+
+                    GattServiceProviderAdvertisingParameters batAdv = new GattServiceProviderAdvertisingParameters();
+                    batAdv.IsConnectable = true;
+                    batAdv.IsDiscoverable = false;
+                    _batteryProvider.StartAdvertising(batAdv);
+                }
+            }
+            catch { }
+
+            // 2. Start HID Service (0x1812)
             GattServiceProviderResult svcResult = await GattServiceProvider.CreateAsync(GattServiceUuids.HumanInterfaceDevice).ToTask();
             if (svcResult.Error != BluetoothError.Success)
                 return "BLE HID 서비스 생성 실패: " + svcResult.Error.ToString();
 
-            _provider = svcResult.ServiceProvider;
-            GattLocalService service = _provider.Service;
+            _hidProvider = svcResult.ServiceProvider;
+            GattLocalService service = _hidProvider.Service;
 
-            // 1. Protocol Mode (0x2A4E)
+            // Protocol Mode (0x2A4E)
             GattLocalCharacteristicParameters protoParams = new GattLocalCharacteristicParameters();
             protoParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.WriteWithoutResponse;
             protoParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
@@ -162,14 +208,14 @@ namespace WinPadLinkHost
                 protoRes.Characteristic.WriteRequested += OnProtocolModeWrite;
             }
 
-            // 2. HID Information (0x2A4A)
+            // HID Information (0x2A4A)
             GattLocalCharacteristicParameters infoParams = new GattLocalCharacteristicParameters();
             infoParams.CharacteristicProperties = GattCharacteristicProperties.Read;
             infoParams.ReadProtectionLevel = GattProtectionLevel.Plain;
             infoParams.StaticValue = (new byte[] { 0x11, 0x01, 0x00, 0x03 }).ToWinRtBuffer();
             await service.CreateCharacteristicAsync(UuidHidInformation, infoParams).ToTask();
 
-            // 3. HID Control Point (0x2A4C)
+            // HID Control Point (0x2A4C)
             GattLocalCharacteristicParameters cpParams = new GattLocalCharacteristicParameters();
             cpParams.CharacteristicProperties = GattCharacteristicProperties.WriteWithoutResponse;
             cpParams.WriteProtectionLevel = GattProtectionLevel.EncryptionRequired;
@@ -179,20 +225,52 @@ namespace WinPadLinkHost
                 cpRes.Characteristic.WriteRequested += OnControlPointWrite;
             }
 
-            // 4. Report Map (0x2A4B)
+            // Report Map (0x2A4B)
             GattLocalCharacteristicParameters mapParams = new GattLocalCharacteristicParameters();
             mapParams.CharacteristicProperties = GattCharacteristicProperties.Read;
             mapParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
             mapParams.StaticValue = HidReportDescriptor.ToWinRtBuffer();
             await service.CreateCharacteristicAsync(UuidReportMap, mapParams).ToTask();
 
-            // 5. Keyboard Input Report (0x2A4D, Report ID = 1)
+            // Boot Keyboard Input (0x2A22) & Output (0x2A32) & Boot Mouse Input (0x2A33)
+            GattLocalCharacteristicParameters bootKbInParams = new GattLocalCharacteristicParameters();
+            bootKbInParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify;
+            bootKbInParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
+            GattLocalCharacteristicResult bootKbInRes = await service.CreateCharacteristicAsync(UuidBootKeyboardInput, bootKbInParams).ToTask();
+            if (bootKbInRes.Error == BluetoothError.Success)
+            {
+                _bootKeyboardInputChar = bootKbInRes.Characteristic;
+                _bootKeyboardInputChar.ReadRequested += OnKeyboardReportRead;
+            }
+
+            GattLocalCharacteristicParameters bootKbOutParams = new GattLocalCharacteristicParameters();
+            bootKbOutParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Write | GattCharacteristicProperties.WriteWithoutResponse;
+            bootKbOutParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
+            bootKbOutParams.WriteProtectionLevel = GattProtectionLevel.EncryptionRequired;
+            GattLocalCharacteristicResult bootKbOutRes = await service.CreateCharacteristicAsync(UuidBootKeyboardOutput, bootKbOutParams).ToTask();
+            if (bootKbOutRes.Error == BluetoothError.Success)
+            {
+                bootKbOutRes.Characteristic.ReadRequested += OnLedReportRead;
+                bootKbOutRes.Characteristic.WriteRequested += OnLedReportWrite;
+            }
+
+            GattLocalCharacteristicParameters bootMsInParams = new GattLocalCharacteristicParameters();
+            bootMsInParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify;
+            bootMsInParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
+            GattLocalCharacteristicResult bootMsInRes = await service.CreateCharacteristicAsync(UuidBootMouseInput, bootMsInParams).ToTask();
+            if (bootMsInRes.Error == BluetoothError.Success)
+            {
+                _bootMouseInputChar = bootMsInRes.Characteristic;
+                _bootMouseInputChar.ReadRequested += OnMouseReportRead;
+            }
+
+            // Keyboard Input Report (0x2A4D, Report ID = 1, Type = 1 Input)
             GattLocalCharacteristicParameters kbParams = new GattLocalCharacteristicParameters();
             kbParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify;
             kbParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
             GattLocalCharacteristicResult kbRes = await service.CreateCharacteristicAsync(UuidReport, kbParams).ToTask();
             if (kbRes.Error != BluetoothError.Success)
-                return "키보드 리포트 특성 생성 실패: " + kbRes.Error.ToString();
+                return "키보드 리포트 생성 실패: " + kbRes.Error.ToString();
             _keyboardReportChar = kbRes.Characteristic;
             _keyboardReportChar.ReadRequested += OnKeyboardReportRead;
             _keyboardReportChar.SubscribedClientsChanged += OnSubscribersChanged;
@@ -202,13 +280,29 @@ namespace WinPadLinkHost
             kbRefParams.StaticValue = (new byte[] { 0x01, 0x01 }).ToWinRtBuffer();
             await _keyboardReportChar.CreateDescriptorAsync(UuidReportReference, kbRefParams).ToTask();
 
-            // 6. Mouse Input Report (0x2A4D, Report ID = 2)
+            // Keyboard Output Report for LEDs (0x2A4D, Report ID = 1, Type = 2 Output)
+            GattLocalCharacteristicParameters kbOutParams = new GattLocalCharacteristicParameters();
+            kbOutParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Write | GattCharacteristicProperties.WriteWithoutResponse;
+            kbOutParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
+            kbOutParams.WriteProtectionLevel = GattProtectionLevel.EncryptionRequired;
+            GattLocalCharacteristicResult kbOutRes = await service.CreateCharacteristicAsync(UuidReport, kbOutParams).ToTask();
+            if (kbOutRes.Error == BluetoothError.Success)
+            {
+                kbOutRes.Characteristic.ReadRequested += OnLedReportRead;
+                kbOutRes.Characteristic.WriteRequested += OnLedReportWrite;
+                GattLocalDescriptorParameters kbOutRef = new GattLocalDescriptorParameters();
+                kbOutRef.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
+                kbOutRef.StaticValue = (new byte[] { 0x01, 0x02 }).ToWinRtBuffer();
+                await kbOutRes.Characteristic.CreateDescriptorAsync(UuidReportReference, kbOutRef).ToTask();
+            }
+
+            // Mouse Input Report (0x2A4D, Report ID = 2, Type = 1 Input)
             GattLocalCharacteristicParameters msParams = new GattLocalCharacteristicParameters();
             msParams.CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify;
             msParams.ReadProtectionLevel = GattProtectionLevel.EncryptionRequired;
             GattLocalCharacteristicResult msRes = await service.CreateCharacteristicAsync(UuidReport, msParams).ToTask();
             if (msRes.Error != BluetoothError.Success)
-                return "마우스 리포트 특성 생성 실패: " + msRes.Error.ToString();
+                return "마우스 리포트 생성 실패: " + msRes.Error.ToString();
             _mouseReportChar = msRes.Characteristic;
             _mouseReportChar.ReadRequested += OnMouseReportRead;
             _mouseReportChar.SubscribedClientsChanged += OnSubscribersChanged;
@@ -218,32 +312,29 @@ namespace WinPadLinkHost
             msRefParams.StaticValue = (new byte[] { 0x02, 0x01 }).ToWinRtBuffer();
             await _mouseReportChar.CreateDescriptorAsync(UuidReportReference, msRefParams).ToTask();
 
-            // Start Advertising
+            // Advertise HID Service prominently
             GattServiceProviderAdvertisingParameters advParams = new GattServiceProviderAdvertisingParameters();
             advParams.IsConnectable = true;
             advParams.IsDiscoverable = true;
-            _provider.StartAdvertising(advParams);
+            _hidProvider.StartAdvertising(advParams);
             _isAdvertising = true;
 
-            RaiseStatus("BLE HID 광고 중 — iPad/iPhone [설정 > Bluetooth]에서 이 PC 이름(" + Environment.MachineName + ")을 연결하세요.");
+            RaiseStatus("블루투스 연결 대기 중 — 폰/패드 [설정 > Bluetooth]에서 '" + Environment.MachineName + "'을(를) 탭해 페어링하세요.");
             return null;
         }
 
         public void Stop()
         {
-            try
-            {
-                if (_provider != null && _isAdvertising)
-                {
-                    _provider.StopAdvertising();
-                }
-            }
-            catch { }
+            try { if (_hidProvider != null && _isAdvertising) _hidProvider.StopAdvertising(); } catch { }
+            try { if (_batteryProvider != null) _batteryProvider.StopAdvertising(); } catch { }
             _isAdvertising = false;
-            _provider = null;
+            _hidProvider = null;
+            _batteryProvider = null;
             _keyboardReportChar = null;
             _mouseReportChar = null;
-            RaiseStatus("BLE HID 중지됨");
+            _bootKeyboardInputChar = null;
+            _bootMouseInputChar = null;
+            RaiseStatus("BLE 키보드·마우스 송출 중지됨");
         }
 
         public void ReleaseAllInputs()
@@ -291,6 +382,19 @@ namespace WinPadLinkHost
 
         public void HandleWindowsKey(uint vkCode, bool down)
         {
+            // Korean Hangul toggle key (VK_HANGUL = 0x15): send Ctrl+Space (universal iOS input switch) or CapsLock
+            if (vkCode == 0x15 && UseCtrlSpaceForHangulKey)
+            {
+                if (down)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        SendRawKeyTap(0x01, 0x2C); // LCtrl + Space -> switches language on iPhone & iPad!
+                    });
+                }
+                return;
+            }
+
             byte modBit = VkToHidModifierBit(vkCode);
             if (modBit != 0)
             {
@@ -306,8 +410,16 @@ namespace WinPadLinkHost
             byte usage = VkToHidUsage(vkCode);
             if (usage == 0) return;
 
+            // Optional smart Ctrl -> Cmd(GUI) translation for common iOS shortcuts (C, V, X, Z, A, F, S, W, T, N, H)
+            bool translateCtrlToCmd = false;
             lock (_stateLock)
             {
+                bool ctrlOnly = (_modifierState == 0x01 || _modifierState == 0x10);
+                if (MapCtrlShortcutsToIosCmd && ctrlOnly && IsCommonShortcutKey(vkCode))
+                {
+                    translateCtrlToCmd = true;
+                }
+
                 if (down)
                 {
                     if (!_pressedKeys.Contains(usage) && _pressedKeys.Count < 6)
@@ -318,23 +430,59 @@ namespace WinPadLinkHost
                     _pressedKeys.Remove(usage);
                 }
             }
-            SendKeyboardReport();
+
+            if (translateCtrlToCmd)
+            {
+                SendKeyboardReportWithCustomModifier(down ? (byte)0x08 : _modifierState); // 0x08 = Left GUI (Command ⌘)
+            }
+            else
+            {
+                SendKeyboardReport();
+            }
         }
 
-        private void SendKeyboardReport()
+        private static bool IsCommonShortcutKey(uint vk)
+        {
+            return vk == 'C' || vk == 'V' || vk == 'X' || vk == 'Z' ||
+                   vk == 'A' || vk == 'F' || vk == 'S' || vk == 'T' || vk == 'W';
+        }
+
+        private void SendRawKeyTap(byte mod, byte usage)
         {
             GattLocalCharacteristic ch = _keyboardReportChar;
             if (ch == null || ch.SubscribedClients == null || ch.SubscribedClients.Count == 0) return;
 
+            byte[] downReport = new byte[] { mod, 0, usage, 0, 0, 0, 0, 0 };
+            byte[] upReport = new byte[8];
+            try
+            {
+                var r1 = ch.NotifyValueAsync(downReport.ToWinRtBuffer());
+                Thread.Sleep(25);
+                var r2 = ch.NotifyValueAsync(upReport.ToWinRtBuffer());
+            }
+            catch { }
+        }
+
+        private void SendKeyboardReport()
+        {
+            byte mod;
+            lock (_stateLock) { mod = _modifierState; }
+            SendKeyboardReportWithCustomModifier(mod);
+        }
+
+        private void SendKeyboardReportWithCustomModifier(byte mod)
+        {
             byte[] report = new byte[8];
             lock (_stateLock)
             {
-                report[0] = _modifierState;
+                report[0] = mod;
                 report[1] = 0x00;
                 for (int i = 0; i < _pressedKeys.Count && i < 6; i++)
                     report[2 + i] = _pressedKeys[i];
             }
 
+            GattLocalCharacteristic ch = (_protocolMode == 0x00 && _bootKeyboardInputChar != null) ? _bootKeyboardInputChar : _keyboardReportChar;
+            if (ch == null || ch.SubscribedClients == null || ch.SubscribedClients.Count == 0) return;
             try
             {
                 var ignored = ch.NotifyValueAsync(report.ToWinRtBuffer());
@@ -344,9 +492,6 @@ namespace WinPadLinkHost
 
         private void SendMouseReport(sbyte dx, sbyte dy, sbyte wheel)
         {
-            GattLocalCharacteristic ch = _mouseReportChar;
-            if (ch == null || ch.SubscribedClients == null || ch.SubscribedClients.Count == 0) return;
-
             byte buttons;
             lock (_stateLock) { buttons = _mouseButtons; }
 
@@ -356,6 +501,8 @@ namespace WinPadLinkHost
             report[2] = unchecked((byte)dy);
             report[3] = unchecked((byte)wheel);
 
+            GattLocalCharacteristic ch = (_protocolMode == 0x00 && _bootMouseInputChar != null) ? _bootMouseInputChar : _mouseReportChar;
+            if (ch == null || ch.SubscribedClients == null || ch.SubscribedClients.Count == 0) return;
             try
             {
                 var ignored = ch.NotifyValueAsync(report.ToWinRtBuffer());
@@ -367,9 +514,9 @@ namespace WinPadLinkHost
         {
             int count = SubscribedCount;
             if (count > 0)
-                RaiseStatus(string.Format("BLE HID 연결됨 ({0}대 기기 구독 중) — Ctrl+Alt+S 로 iOS 제어 전환 가능", count));
+                RaiseStatus(string.Format("폰/패드 블루투스 연결됨 ({0}대) — 화면 끝으로 이동하거나 Ctrl+Alt+S 로 즉시 제어!", count));
             else
-                RaiseStatus("BLE HID 광고 중 (연결 대기)");
+                RaiseStatus("블루투스 연결 대기 중 — 폰/패드 [설정 > Bluetooth]에서 '" + Environment.MachineName + "' 선택");
         }
 
         private async void OnProtocolModeRead(GattLocalCharacteristic sender, GattReadRequestedEventArgs args)
@@ -409,6 +556,35 @@ namespace WinPadLinkHost
                 GattWriteRequest req = await args.GetRequestAsync().ToTask();
                 if (req != null && req.Option == GattWriteOption.WriteWithResponse)
                     req.Respond();
+            }
+            finally { deferral.Complete(); }
+        }
+
+        private async void OnLedReportRead(GattLocalCharacteristic sender, GattReadRequestedEventArgs args)
+        {
+            Deferral deferral = args.GetDeferral();
+            try
+            {
+                GattReadRequest req = await args.GetRequestAsync().ToTask();
+                if (req != null)
+                    req.RespondWithValue((new byte[] { _ledState }).ToWinRtBuffer());
+            }
+            finally { deferral.Complete(); }
+        }
+
+        private async void OnLedReportWrite(GattLocalCharacteristic sender, GattWriteRequestedEventArgs args)
+        {
+            Deferral deferral = args.GetDeferral();
+            try
+            {
+                GattWriteRequest req = await args.GetRequestAsync().ToTask();
+                if (req != null && req.Value != null && req.Value.Length > 0)
+                {
+                    DataReader r = DataReader.FromBuffer(req.Value);
+                    _ledState = r.ReadByte();
+                    if (req.Option == GattWriteOption.WriteWithResponse)
+                        req.Respond();
+                }
             }
             finally { deferral.Complete(); }
         }
@@ -459,6 +635,39 @@ namespace WinPadLinkHost
             }
         }
 
+        public static string VkToKeyLabel(uint vk, bool shift)
+        {
+            if (vk >= 'A' && vk <= 'Z')
+            {
+                char c = (char)vk;
+                return shift ? c.ToString() : char.ToLowerInvariant(c).ToString();
+            }
+            if (vk >= '0' && vk <= '9')
+            {
+                string shiftedDigits = ")!@#$%^&*(";
+                int idx = (int)(vk - '0');
+                return shift ? shiftedDigits[idx].ToString() : ((char)vk).ToString();
+            }
+            switch (vk)
+            {
+                case 0x20: return " ";
+                case 0x0D: return "\n";
+                case 0x09: return "\t";
+                case 0xBD: return shift ? "_" : "-";
+                case 0xBB: return shift ? "+" : "=";
+                case 0xDB: return shift ? "{" : "[";
+                case 0xDD: return shift ? "}" : "]";
+                case 0xDC: return shift ? "|" : "\\";
+                case 0xBA: return shift ? ":" : ";";
+                case 0xDE: return shift ? "\"" : "'";
+                case 0xC0: return shift ? "~" : "`";
+                case 0xBC: return shift ? "<" : ",";
+                case 0xBE: return shift ? ">" : ".";
+                case 0xBF: return shift ? "?" : "/";
+                default: return null;
+            }
+        }
+
         private static byte VkToHidUsage(uint vk)
         {
             if (vk >= 'A' && vk <= 'Z')
@@ -488,8 +697,8 @@ namespace WinPadLinkHost
                 case 0xBC: return 0x36; // ,
                 case 0xBE: return 0x37; // .
                 case 0xBF: return 0x38; // /
-                case 0x14: return 0x39; // CapsLock (한/영 전환 in iOS)
-                case 0x15: return 0x39; // Hangul key -> CapsLock for iOS language switch
+                case 0x14: return 0x39; // CapsLock
+                case 0x15: return 0x39; // Hangul fallback to CapsLock
                 case 0x2D: return 0x49; // Insert
                 case 0x24: return 0x4A; // Home
                 case 0x21: return 0x4B; // PageUp

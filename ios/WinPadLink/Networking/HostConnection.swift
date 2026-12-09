@@ -6,6 +6,7 @@ final class HostConnection: ObservableObject {
     @AppStorage("savedHostIP") var savedHostIP: String = ""
     @AppStorage("savedHostPort") var savedHostPort: Int = 8765
     @AppStorage("autoSyncClipboard") var autoSyncClipboard: Bool = true
+    @AppStorage("autoCopyLaptopTyping") var autoCopyLaptopTyping: Bool = true
 
     @Published var isConnected: Bool = false
     @Published var isScanning: Bool = false
@@ -20,8 +21,20 @@ final class HostConnection: ObservableObject {
     @Published var latencyMs: Int = 0
     @Published var fps: Int = 0
 
+    // Laptop -> iPhone/iPad Keyboard & Mouse State
+    @Published var pcControlActive: Bool = false
+    @Published var bleConnectedCount: Int = 0
+    @Published var remoteCursorNormX: Double = 0.5
+    @Published var remoteCursorNormY: Double = 0.5
+    @Published var remoteCursorPressed: Bool = false
+    @Published var remoteMouseActionLabel: String = "대기 중"
+    @Published var remoteTypedText: String = ""
+    @Published var isKoreanInputMode: Bool = false
+    @Published var lastReceivedKeyBadge: String = ""
+
     @Published var clipboardHistory: [ClipboardHistoryItem] = []
 
+    private let hangul = HangulComposer()
     private var session: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var pingTimer: Timer?
@@ -91,6 +104,7 @@ final class HostConnection: ObservableObject {
         session?.invalidateAndCancel()
         session = nil
         isConnected = false
+        pcControlActive = false
         fps = 0
         statusText = "연결 안 됨"
     }
@@ -128,6 +142,7 @@ final class HostConnection: ObservableObject {
             case .failure(let error):
                 DispatchQueue.main.async {
                     self.isConnected = false
+                    self.pcControlActive = false
                     self.fps = 0
                     self.statusText = "연결 끊김 (\(error.localizedDescription))"
                 }
@@ -141,7 +156,6 @@ final class HostConnection: ObservableObject {
         let payload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
 
         if kind == 0x01 {
-            // Video JPEG Frame
             decodeQueue.async { [weak self] in
                 guard let self = self, let img = UIImage(data: payload) else { return }
                 let ratio = img.size.height > 0 ? (img.size.width / img.size.height) : (16.0 / 9.0)
@@ -160,7 +174,6 @@ final class HostConnection: ObservableObject {
                 }
             }
         } else if kind == 0x02 {
-            // Clipboard Image from Windows
             guard let img = UIImage(data: payload) else { return }
             DispatchQueue.main.async {
                 UIPasteboard.general.image = img
@@ -180,6 +193,8 @@ final class HostConnection: ObservableObject {
             case "host_info":
                 self.hostName = (json["pcName"] as? String) ?? "Windows PC"
                 self.activeMonitorIndex = (json["activeMonitor"] as? Int) ?? 0
+                self.pcControlActive = (json["iosControlActive"] as? Bool) ?? false
+                self.bleConnectedCount = (json["bleConnected"] as? Int) ?? 0
                 if let w = json["width"] as? Int, let h = json["height"] as? Int, h > 0 {
                     self.monitorAspectRatio = CGFloat(w) / CGFloat(h)
                 }
@@ -194,6 +209,39 @@ final class HostConnection: ObservableObject {
                     }
                 }
                 self.statusText = "\(self.hostName) 연결됨"
+
+            case "pc_control_state":
+                self.pcControlActive = (json["active"] as? Bool) ?? false
+                self.remoteMouseActionLabel = self.pcControlActive ? "노트북 마우스·키보드 수신 중" : "대기 중"
+
+            case "pc_mouse_move":
+                if let nx = json["nx"] as? Double, let ny = json["ny"] as? Double {
+                    self.remoteCursorNormX = min(1.0, max(0.0, nx))
+                    self.remoteCursorNormY = min(1.0, max(0.0, ny))
+                } else if let dx = json["dx"] as? Int, let dy = json["dy"] as? Int {
+                    self.remoteCursorNormX = min(1.0, max(0.0, self.remoteCursorNormX + Double(dx) / 1000.0))
+                    self.remoteCursorNormY = min(1.0, max(0.0, self.remoteCursorNormY + Double(dy) / 800.0))
+                }
+
+            case "pc_mouse_btn":
+                let btn = (json["button"] as? String) ?? "left"
+                let down = (json["down"] as? Bool) ?? false
+                self.remoteCursorPressed = down
+                let korBtn = (btn == "right") ? "우클릭" : (btn == "middle" ? "휠클릭" : "좌클릭")
+                self.remoteMouseActionLabel = down ? "\(korBtn) 누름" : "\(korBtn) 뗌"
+
+            case "pc_mouse_wheel":
+                let dy = (json["dy"] as? Int) ?? 0
+                self.remoteMouseActionLabel = dy > 0 ? "휠 위로 스크롤" : "휠 아래로 스크롤"
+
+            case "pc_key":
+                self.handleIncomingLaptopKey(json)
+
+            case "pc_text_input":
+                if let str = json["text"] as? String, !str.isEmpty {
+                    self.hangul.appendDirectText(str)
+                    self.syncHangulTextToUi(forceCopy: true)
+                }
 
             case "clipboard_text":
                 if let clip = json["text"] as? String, !clip.isEmpty {
@@ -212,6 +260,85 @@ final class HostConnection: ObservableObject {
                 break
             }
         }
+    }
+
+    private func handleIncomingLaptopKey(_ json: [String: Any]) {
+        guard let down = json["down"] as? Bool, down,
+              let vk = json["vk"] as? Int else { return }
+
+        let ctrl = (json["ctrl"] as? Bool) ?? false
+
+        // Hangul/English switch: VK_HANGUL (0x15), CapsLock (0x14), or Ctrl+Space
+        if vk == 0x15 || vk == 0x14 || (ctrl && vk == 0x20) {
+            hangul.toggleLanguage()
+            isKoreanInputMode = hangul.isKoreanMode
+            lastReceivedKeyBadge = isKoreanInputMode ? "한/영 → 한글" : "한/영 → ENG"
+            return
+        }
+
+        if ctrl {
+            if vk == 0x43 { // Ctrl+C -> Copy received text to iOS Clipboard
+                copyRemoteTypedTextToPasteboard()
+                lastReceivedKeyBadge = "Ctrl+C (복사됨)"
+            } else if vk == 0x41 { // Ctrl+A
+                lastReceivedKeyBadge = "Ctrl+A"
+            } else if vk == 0x08 { // Ctrl+Backspace -> Clear all
+                clearRemoteTypedText()
+                lastReceivedKeyBadge = "전체 지움"
+            }
+            return
+        }
+
+        if vk == 0x08 { // Backspace
+            hangul.backspace()
+            lastReceivedKeyBadge = "⌫"
+            syncHangulTextToUi(forceCopy: false)
+            return
+        }
+
+        if vk == 0x1B { // ESC
+            lastReceivedKeyBadge = "ESC"
+            return
+        }
+
+        if let chStr = json["char"] as? String, let firstChar = chStr.first {
+            hangul.inputCharacter(firstChar)
+            lastReceivedKeyBadge = chStr == "\n" ? "Enter" : (chStr == " " ? "Space" : chStr)
+            syncHangulTextToUi(forceCopy: chStr == "\n")
+        }
+    }
+
+    private func syncHangulTextToUi(forceCopy: Bool) {
+        remoteTypedText = hangul.fullText
+        if (autoCopyLaptopTyping || forceCopy) && !remoteTypedText.isEmpty {
+            UIPasteboard.general.string = remoteTypedText
+            lastSyncedChangeCount = UIPasteboard.general.changeCount
+        }
+    }
+
+    func updateRemoteTypedTextManually(_ text: String) {
+        hangul.setText(text)
+        remoteTypedText = text
+    }
+
+    func clearRemoteTypedText() {
+        hangul.clear()
+        remoteTypedText = ""
+    }
+
+    func copyRemoteTypedTextToPasteboard() {
+        guard !remoteTypedText.isEmpty else { return }
+        UIPasteboard.general.string = remoteTypedText
+        lastSyncedChangeCount = UIPasteboard.general.changeCount
+    }
+
+    func toggleRemoteKoreanMode() {
+        hangul.toggleLanguage()
+        isKoreanInputMode = hangul.isKoreanMode
+    }
+
+    func requestPcControl(_ active: Bool) {
+        sendJSON(["type": "request_ios_control", "active": active ? 1 : 0])
     }
 
     private func prependHistory(source: String, kind: ClipboardHistoryItem.Kind) {
