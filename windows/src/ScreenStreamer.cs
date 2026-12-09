@@ -19,15 +19,18 @@ namespace WinPadLinkHost
         private volatile int _scalePercent = 75;
         private volatile bool _drawCursor = true;
         private volatile int _measuredFps = 0;
+        private volatile int _adaptiveQuality = 65;
 
         private readonly Action<byte[], int, int> _onFrame;
         private readonly Func<bool> _hasClients;
+        private readonly Func<int> _getLastSendMs;
         private readonly ImageCodecInfo _jpegEncoder;
 
-        public ScreenStreamer(Func<bool> hasClients, Action<byte[], int, int> onFrame)
+        public ScreenStreamer(Func<bool> hasClients, Action<byte[], int, int> onFrame, Func<int> getLastSendMs)
         {
             _hasClients = hasClients;
             _onFrame = onFrame;
+            _getLastSendMs = getLastSendMs;
             _jpegEncoder = FindJpegEncoder();
         }
 
@@ -40,19 +43,24 @@ namespace WinPadLinkHost
         public int TargetFps
         {
             get { return _targetFps; }
-            set { _targetFps = Math.Max(5, Math.Min(60, value)); }
+            set { _targetFps = Math.Max(10, Math.Min(60, value)); }
         }
 
         public long JpegQuality
         {
             get { return _jpegQuality; }
-            set { _jpegQuality = (int)Math.Max(25L, Math.Min(95L, value)); }
+            set
+            {
+                int q = (int)Math.Max(30L, Math.Min(92L, value));
+                _jpegQuality = q;
+                _adaptiveQuality = q;
+            }
         }
 
         public double Scale
         {
             get { return _scalePercent / 100.0; }
-            set { _scalePercent = (int)Math.Round(Math.Max(0.35, Math.Min(1.0, value)) * 100.0); }
+            set { _scalePercent = (int)Math.Round(Math.Max(0.40, Math.Min(1.0, value)) * 100.0); }
         }
 
         public int MeasuredFps
@@ -77,6 +85,7 @@ namespace WinPadLinkHost
             _running = true;
             _thread = new Thread(CaptureLoop);
             _thread.IsBackground = true;
+            _thread.Priority = ThreadPriority.AboveNormal;
             _thread.Name = "ScreenStreamerThread";
             _thread.Start();
         }
@@ -94,9 +103,16 @@ namespace WinPadLinkHost
         {
             Bitmap srcBmp = null;
             Bitmap scaledBmp = null;
+            Graphics scaledGraphics = null;
+            MemoryStream reusableMs = new MemoryStream(262144);
+            EncoderParameters ep = new EncoderParameters(1);
+
             int lastW = 0, lastH = 0, lastOutW = 0, lastOutH = 0;
             int framesThisSec = 0;
             long fpsTick = Environment.TickCount;
+            ulong lastFrameHash = 0;
+            long lastForcedSendTick = 0;
+            int lastCursorX = -1, lastCursorY = -1;
 
             try
             {
@@ -105,7 +121,8 @@ namespace WinPadLinkHost
                     if (_hasClients == null || !_hasClients())
                     {
                         _measuredFps = 0;
-                        Thread.Sleep(150);
+                        lastFrameHash = 0;
+                        Thread.Sleep(120);
                         continue;
                     }
 
@@ -123,47 +140,71 @@ namespace WinPadLinkHost
                         srcBmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
                         lastW = w;
                         lastH = h;
+                        lastFrameHash = 0;
                     }
 
                     bool needScale = (outW != w || outH != h);
                     if (needScale && (scaledBmp == null || outW != lastOutW || outH != lastOutH))
                     {
+                        if (scaledGraphics != null) { scaledGraphics.Dispose(); scaledGraphics = null; }
                         if (scaledBmp != null) scaledBmp.Dispose();
                         scaledBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                        scaledGraphics = Graphics.FromImage(scaledBmp);
+                        scaledGraphics.InterpolationMode = InterpolationMode.Bilinear;
+                        scaledGraphics.CompositingQuality = CompositingQuality.HighSpeed;
+                        scaledGraphics.CompositingMode = CompositingMode.SourceCopy;
+                        scaledGraphics.SmoothingMode = SmoothingMode.None;
+                        scaledGraphics.PixelOffsetMode = PixelOffsetMode.Half;
                         lastOutW = outW;
                         lastOutH = outH;
+                        lastFrameHash = 0;
                     }
 
-                    bool captured = CaptureScreenToBitmap(bounds, srcBmp, _drawCursor);
+                    int curX, curY;
+                    bool captured = CaptureScreenToBitmap(bounds, srcBmp, _drawCursor, out curX, out curY);
                     if (captured)
                     {
                         Bitmap encodeTarget = srcBmp;
-                        if (needScale && scaledBmp != null)
+                        if (needScale && scaledBmp != null && scaledGraphics != null)
                         {
-                            using (Graphics g = Graphics.FromImage(scaledBmp))
-                            {
-                                g.InterpolationMode = InterpolationMode.Bilinear;
-                                g.CompositingQuality = CompositingQuality.HighSpeed;
-                                g.SmoothingMode = SmoothingMode.None;
-                                g.DrawImage(srcBmp, 0, 0, outW, outH);
-                            }
+                            scaledGraphics.DrawImage(srcBmp, 0, 0, outW, outH);
                             encodeTarget = scaledBmp;
                         }
 
-                        using (MemoryStream ms = new MemoryStream(131072))
+                        // Fast sampled frame hash: skip duplicate static frames to keep Wi-Fi clear & low-latency
+                        ulong frameHash = ComputeFastBitmapHash(encodeTarget);
+                        long nowTick = Environment.TickCount;
+                        bool cursorMoved = (curX != lastCursorX || curY != lastCursorY);
+                        bool periodicKeepalive = (nowTick - lastForcedSendTick >= 600);
+
+                        if (frameHash != lastFrameHash || cursorMoved || periodicKeepalive)
                         {
-                            ms.WriteByte(0x01); // Frame header: 0x01 = Video JPEG frame
-                            using (EncoderParameters ep = new EncoderParameters(1))
-                            {
-                                ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
-                                encodeTarget.Save(ms, _jpegEncoder, ep);
-                            }
-                            byte[] packet = ms.ToArray();
+                            lastFrameHash = frameHash;
+                            lastCursorX = curX;
+                            lastCursorY = curY;
+                            lastForcedSendTick = nowTick;
+
+                            // Adaptive JPEG quality based on recent network send time
+                            int baseQ = _jpegQuality;
+                            int sendMs = (_getLastSendMs != null) ? _getLastSendMs() : 0;
+                            if (sendMs > 45)
+                                _adaptiveQuality = Math.Max(34, _adaptiveQuality - 5);
+                            else if (sendMs > 25)
+                                _adaptiveQuality = Math.Max(42, _adaptiveQuality - 2);
+                            else if (sendMs < 12 && _adaptiveQuality < baseQ)
+                                _adaptiveQuality = Math.Min(baseQ, _adaptiveQuality + 2);
+
+                            reusableMs.SetLength(0);
+                            reusableMs.WriteByte(0x01); // 0x01 = Video JPEG frame
+                            ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)_adaptiveQuality);
+                            encodeTarget.Save(reusableMs, _jpegEncoder, ep);
+
+                            byte[] packet = reusableMs.ToArray();
                             if (_onFrame != null)
                                 _onFrame(packet, w, h);
-                        }
 
-                        framesThisSec++;
+                            framesThisSec++;
+                        }
                     }
 
                     long now = Environment.TickCount;
@@ -174,7 +215,7 @@ namespace WinPadLinkHost
                         fpsTick = now;
                     }
 
-                    int intervalMs = Math.Max(15, 1000 / Math.Max(5, _targetFps));
+                    int intervalMs = Math.Max(14, 1000 / Math.Max(10, _targetFps));
                     int elapsed = (int)(Environment.TickCount - frameStart);
                     int sleep = intervalMs - elapsed;
                     if (sleep > 1)
@@ -188,13 +229,18 @@ namespace WinPadLinkHost
             }
             finally
             {
-                if (srcBmp != null) srcBmp.Dispose();
+                ep.Dispose();
+                reusableMs.Dispose();
+                if (scaledGraphics != null) scaledGraphics.Dispose();
                 if (scaledBmp != null) scaledBmp.Dispose();
+                if (srcBmp != null) srcBmp.Dispose();
             }
         }
 
-        private static bool CaptureScreenToBitmap(Rectangle bounds, Bitmap target, bool drawCursor)
+        private static bool CaptureScreenToBitmap(Rectangle bounds, Bitmap target, bool drawCursor, out int cursorX, out int cursorY)
         {
+            cursorX = -1;
+            cursorY = -1;
             IntPtr desktopWnd = NativeMethods.GetDesktopWindow();
             IntPtr desktopDc = IntPtr.Zero;
             try
@@ -207,10 +253,11 @@ namespace WinPadLinkHost
                     IntPtr destDc = g.GetHdc();
                     try
                     {
+                        // Use pure SRCCOPY (without CAPTUREBLT) to avoid Windows 10/11 DWM composition stalls & cursor flicker!
                         NativeMethods.BitBlt(
                             destDc, 0, 0, bounds.Width, bounds.Height,
                             desktopDc, bounds.Left, bounds.Top,
-                            NativeMethods.SRCCOPY | NativeMethods.CAPTUREBLT);
+                            NativeMethods.SRCCOPY);
 
                         if (drawCursor)
                         {
@@ -220,6 +267,8 @@ namespace WinPadLinkHost
                             {
                                 int cx = ci.ptScreenPos.x - bounds.Left;
                                 int cy = ci.ptScreenPos.y - bounds.Top;
+                                cursorX = cx;
+                                cursorY = cy;
                                 NativeMethods.ICONINFO ii;
                                 if (NativeMethods.GetIconInfo(ci.hCursor, out ii))
                                 {
@@ -250,6 +299,46 @@ namespace WinPadLinkHost
             {
                 if (desktopDc != IntPtr.Zero)
                     NativeMethods.ReleaseDC(desktopWnd, desktopDc);
+            }
+        }
+
+        private static ulong ComputeFastBitmapHash(Bitmap bmp)
+        {
+            BitmapData data = null;
+            try
+            {
+                Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                int stride = data.Stride;
+                int h = bmp.Height;
+                int wBytes = bmp.Width * 3;
+                ulong hash = 14695981039346656037UL;
+
+                // Sample ~24 horizontal rows x 32 columns = ~768 points (~0.1ms total)
+                int rowStep = Math.Max(1, h / 24);
+                int colStep = Math.Max(3, (wBytes / 32) - ((wBytes / 32) % 3));
+                byte[] rowBuf = new byte[wBytes];
+
+                for (int y = 0; y < h; y += rowStep)
+                {
+                    IntPtr rowPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * stride);
+                    Marshal.Copy(rowPtr, rowBuf, 0, wBytes);
+                    for (int x = 0; x + 2 < wBytes; x += colStep)
+                    {
+                        uint px = (uint)(rowBuf[x] | (rowBuf[x + 1] << 8) | (rowBuf[x + 2] << 16));
+                        hash ^= px;
+                        hash *= 1099511628211UL;
+                    }
+                }
+                return hash;
+            }
+            catch
+            {
+                return (ulong)Environment.TickCount;
+            }
+            finally
+            {
+                if (data != null) bmp.UnlockBits(data);
             }
         }
 

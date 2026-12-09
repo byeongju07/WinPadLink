@@ -59,6 +59,7 @@ namespace WinPadLinkHost
         private bool _altHeld = false;
         private bool _shiftHeld = false;
         private bool _winHeld = false;
+        private long _lastWsMouseTick = 0;
 
         // Edge mode: 0=Off (Hotkey only), 1=Right Edge, 2=Left Edge, 3=Bottom Edge, 4=Top Edge
         private volatile int _edgeMode = 1;
@@ -86,7 +87,8 @@ namespace WinPadLinkHost
 
             _streamer = new ScreenStreamer(
                 delegate() { return _wsServer.ClientCount > 0; },
-                delegate(byte[] framePacket, int w, int h) { _wsServer.BroadcastVideoFrame(framePacket); }
+                delegate(byte[] framePacket, int w, int h) { _wsServer.BroadcastVideoFrame(framePacket); },
+                delegate() { return _wsServer.MaxClientSendMs; }
             );
 
             _bleServer = new BleHidServer();
@@ -740,15 +742,20 @@ namespace WinPadLinkHost
                         _virtualIosX = Math.Max(0, Math.Min(1000, _virtualIosX));
                         _virtualIosY = Math.Max(0, Math.Min(800, _virtualIosY));
 
-                        // 3) Forward over Wi-Fi WebSocket to WinPadLink iOS app
+                        // 3) Forward over Wi-Fi WebSocket to WinPadLink iOS app (throttled to ~60Hz to avoid 1000Hz mouse flood)
                         if (_wsServer.ClientCount > 0)
                         {
-                            string json = string.Format(
-                                "{{\"type\":\"pc_mouse_move\",\"dx\":{0},\"dy\":{1},\"nx\":{2},\"ny\":{3}}}",
-                                dx, dy,
-                                (_virtualIosX / 1000.0).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
-                                (_virtualIosY / 800.0).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
-                            _wsServer.BroadcastText(json);
+                            long nowMs = Environment.TickCount;
+                            if (nowMs - _lastWsMouseTick >= 15)
+                            {
+                                _lastWsMouseTick = nowMs;
+                                string json = string.Format(
+                                    "{{\"type\":\"pc_mouse_move\",\"dx\":{0},\"dy\":{1},\"nx\":{2},\"ny\":{3}}}",
+                                    dx, dy,
+                                    (_virtualIosX / 1000.0).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
+                                    (_virtualIosY / 800.0).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
+                                _wsServer.BroadcastText(json);
+                            }
                         }
 
                         _recenteringCursor = true;

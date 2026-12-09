@@ -48,6 +48,7 @@ struct ContentView: View {
         }
         .onAppear {
             if !connection.isConnected {
+                connection.autoConnectIfSaved()
                 connection.scanHosts()
             }
         }

@@ -9,6 +9,7 @@ final class HostConnection: ObservableObject {
     @AppStorage("autoCopyLaptopTyping") var autoCopyLaptopTyping: Bool = true
 
     @Published var isConnected: Bool = false
+    @Published var isReconnecting: Bool = false
     @Published var isScanning: Bool = false
     @Published var statusText: String = "연결 안 됨"
     @Published var hostName: String = ""
@@ -38,7 +39,21 @@ final class HostConnection: ObservableObject {
     private var session: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var pingTimer: Timer?
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var shouldStayConnected: Bool = false
+    private var reconnectAttempt: Int = 0
+    private var lastActivityTime: TimeInterval = Date().timeIntervalSince1970
+    private var connectionGeneration: Int = 0
+
+    // Latest-frame-only hardware JPEG decode pipeline (zero backlog, zero main-thread decode stall)
     private let decodeQueue = DispatchQueue(label: "com.winpadlink.framedecode", qos: .userInteractive)
+    private let frameLock = NSLock()
+    private var pendingFrameData: Data?
+    private var isDecodingFrame: Bool = false
+
+    // Input throttling (prevents 120Hz ProMotion touch drag flooding)
+    private var lastMouseAbsSendTime: TimeInterval = 0
+    private var lastMouseRelSendTime: TimeInterval = 0
 
     private var frameCounter: Int = 0
     private var lastFpsTimestamp: TimeInterval = Date().timeIntervalSince1970
@@ -65,70 +80,146 @@ final class HostConnection: ObservableObject {
         }
     }
 
+    func autoConnectIfSaved() {
+        if !isConnected && !savedHostIP.isEmpty {
+            connect(ip: savedHostIP, port: savedHostPort)
+        }
+    }
+
     func connect(ip: String, port: Int = 8765) {
         let trimmedIp = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedIp.isEmpty else { return }
 
-        disconnect()
-
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        shouldStayConnected = true
+        reconnectAttempt = 0
         savedHostIP = trimmedIp
         savedHostPort = port
-        statusText = "\(trimmedIp):\(port) 연결 중..."
 
-        guard let url = URL(string: "ws://\(trimmedIp):\(port)/ws") else {
+        openSocket(ip: trimmedIp, port: port)
+    }
+
+    private func openSocket(ip: String, port: Int) {
+        teardownSocketOnly()
+        connectionGeneration += 1
+        let gen = connectionGeneration
+
+        statusText = isReconnecting ? "\(ip) 재연결 중..." : "\(ip):\(port) 연결 중..."
+
+        guard let url = URL(string: "ws://\(ip):\(port)/ws") else {
             statusText = "잘못된 주소 형식"
+            shouldStayConnected = false
             return
         }
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 10
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 3600
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+
         let newSession = URLSession(configuration: config)
         let task = newSession.webSocketTask(with: url)
-        task.maximumMessageSize = 32 * 1024 * 1024
+        task.maximumMessageSize = 16 * 1024 * 1024
 
         self.session = newSession
         self.webSocketTask = task
+        self.lastActivityTime = Date().timeIntervalSince1970
         task.resume()
 
         isConnected = true
-        statusText = "\(trimmedIp) 연결됨"
-        startReceiveLoop()
-        startPingTimer()
+        isReconnecting = false
+        statusText = "\(ip) 연결됨"
+        startReceiveLoop(generation: gen)
+        startPingTimer(generation: gen)
     }
 
     func disconnect() {
-        pingTimer?.invalidate()
-        pingTimer = nil
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        webSocketTask = nil
-        session?.invalidateAndCancel()
-        session = nil
+        shouldStayConnected = false
+        isReconnecting = false
+        reconnectAttempt = 0
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        teardownSocketOnly()
         isConnected = false
         pcControlActive = false
         fps = 0
         statusText = "연결 안 됨"
     }
 
+    private func teardownSocketOnly() {
+        pingTimer?.invalidate()
+        pingTimer = nil
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+        session?.invalidateAndCancel()
+        session = nil
+
+        frameLock.lock()
+        pendingFrameData = nil
+        frameLock.unlock()
+    }
+
+    private func handleConnectionDropped(generation: Int, reason: String) {
+        guard generation == connectionGeneration else { return }
+        teardownSocketOnly()
+        isConnected = false
+        pcControlActive = false
+        fps = 0
+
+        guard shouldStayConnected, !savedHostIP.isEmpty else {
+            statusText = "연결 끊김"
+            return
+        }
+
+        isReconnecting = true
+        reconnectAttempt += 1
+        let delay: TimeInterval = min(2.5, reconnectAttempt <= 2 ? 0.5 : (reconnectAttempt <= 5 ? 1.0 : 2.0))
+        statusText = "자동 재연결 중... (\(savedHostIP))"
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.shouldStayConnected, !self.savedHostIP.isEmpty else { return }
+            self.openSocket(ip: self.savedHostIP, port: self.savedHostPort)
+        }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func handleAppBecameActive() {
-        if isConnected && autoSyncClipboard {
+        if shouldStayConnected && !isConnected && !savedHostIP.isEmpty {
+            reconnectAttempt = 0
+            openSocket(ip: savedHostIP, port: savedHostPort)
+        } else if isConnected && autoSyncClipboard {
             pushLocalClipboardToHost(manual: false)
         }
     }
 
-    private func startPingTimer() {
+    private func startPingTimer(generation: Int) {
         pingTimer?.invalidate()
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.isConnected else { return }
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self = self, self.isConnected, generation == self.connectionGeneration else { return }
+
+            // Watchdog: if no packet/frame/pong arrived for 5.5 seconds, proactively reconnect
+            let idle = Date().timeIntervalSince1970 - self.lastActivityTime
+            if idle > 5.5 {
+                self.handleConnectionDropped(generation: generation, reason: "timeout")
+                return
+            }
+
             let nowMs = Date().timeIntervalSince1970 * 1000.0
             self.sendJSON(["type": "ping", "ts": nowMs])
         }
     }
 
-    private func startReceiveLoop() {
+    private func startReceiveLoop(generation: Int) {
         webSocketTask?.receive { [weak self] result in
-            guard let self = self else { return }
+            guard let self = self, generation == self.connectionGeneration else { return }
             switch result {
             case .success(let message):
+                self.lastActivityTime = Date().timeIntervalSince1970
+                self.reconnectAttempt = 0
                 switch message {
                 case .data(let data):
                     self.handleBinaryMessage(data)
@@ -137,14 +228,11 @@ final class HostConnection: ObservableObject {
                 @unknown default:
                     break
                 }
-                self.startReceiveLoop()
+                self.startReceiveLoop(generation: generation)
 
             case .failure(let error):
                 DispatchQueue.main.async {
-                    self.isConnected = false
-                    self.pcControlActive = false
-                    self.fps = 0
-                    self.statusText = "연결 끊김 (\(error.localizedDescription))"
+                    self.handleConnectionDropped(generation: generation, reason: error.localizedDescription)
                 }
             }
         }
@@ -156,11 +244,48 @@ final class HostConnection: ObservableObject {
         let payload = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
 
         if kind == 0x01 {
-            decodeQueue.async { [weak self] in
-                guard let self = self, let img = UIImage(data: payload) else { return }
-                let ratio = img.size.height > 0 ? (img.size.width / img.size.height) : (16.0 / 9.0)
+            // Latest-frame-only slot: replace any queued older frame so latency never builds up
+            frameLock.lock()
+            pendingFrameData = payload
+            let shouldStart = !isDecodingFrame
+            if shouldStart {
+                isDecodingFrame = true
+            }
+            frameLock.unlock()
+
+            if shouldStart {
+                drainLatestFrameDecode()
+            }
+        } else if kind == 0x02 {
+            guard let img = UIImage(data: payload) else { return }
+            DispatchQueue.main.async {
+                UIPasteboard.general.image = img
+                self.lastSyncedChangeCount = UIPasteboard.general.changeCount
+                self.prependHistory(source: "Windows PC", kind: .image(img))
+            }
+        }
+    }
+
+    private func drainLatestFrameDecode() {
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            while true {
+                self.frameLock.lock()
+                guard let nextData = self.pendingFrameData else {
+                    self.isDecodingFrame = false
+                    self.frameLock.unlock()
+                    return
+                }
+                self.pendingFrameData = nil
+                self.frameLock.unlock()
+
+                // Off-main-thread hardware JPEG decode via preparingForDisplay() (iOS 15+)
+                guard let rawImg = UIImage(data: nextData) else { continue }
+                let decodedImg = rawImg.preparingForDisplay() ?? rawImg
+                let ratio = decodedImg.size.height > 0 ? (decodedImg.size.width / decodedImg.size.height) : (16.0 / 9.0)
+
                 DispatchQueue.main.async {
-                    self.currentFrame = img
+                    self.currentFrame = decodedImg
                     if abs(self.monitorAspectRatio - ratio) > 0.01 {
                         self.monitorAspectRatio = ratio
                     }
@@ -172,13 +297,6 @@ final class HostConnection: ObservableObject {
                         self.lastFpsTimestamp = now
                     }
                 }
-            }
-        } else if kind == 0x02 {
-            guard let img = UIImage(data: payload) else { return }
-            DispatchQueue.main.async {
-                UIPasteboard.general.image = img
-                self.lastSyncedChangeCount = UIPasteboard.general.changeCount
-                self.prependHistory(source: "Windows PC", kind: .image(img))
             }
         }
     }
@@ -268,7 +386,6 @@ final class HostConnection: ObservableObject {
 
         let ctrl = (json["ctrl"] as? Bool) ?? false
 
-        // Hangul/English switch: VK_HANGUL (0x15), CapsLock (0x14), or Ctrl+Space
         if vk == 0x15 || vk == 0x14 || (ctrl && vk == 0x20) {
             hangul.toggleLanguage()
             isKoreanInputMode = hangul.isKoreanMode
@@ -277,26 +394,26 @@ final class HostConnection: ObservableObject {
         }
 
         if ctrl {
-            if vk == 0x43 { // Ctrl+C -> Copy received text to iOS Clipboard
+            if vk == 0x43 {
                 copyRemoteTypedTextToPasteboard()
                 lastReceivedKeyBadge = "Ctrl+C (복사됨)"
-            } else if vk == 0x41 { // Ctrl+A
+            } else if vk == 0x41 {
                 lastReceivedKeyBadge = "Ctrl+A"
-            } else if vk == 0x08 { // Ctrl+Backspace -> Clear all
+            } else if vk == 0x08 {
                 clearRemoteTypedText()
                 lastReceivedKeyBadge = "전체 지움"
             }
             return
         }
 
-        if vk == 0x08 { // Backspace
+        if vk == 0x08 {
             hangul.backspace()
             lastReceivedKeyBadge = "⌫"
             syncHangulTextToUi(forceCopy: false)
             return
         }
 
-        if vk == 0x1B { // ESC
+        if vk == 0x1B {
             lastReceivedKeyBadge = "ESC"
             return
         }
@@ -358,7 +475,10 @@ final class HostConnection: ObservableObject {
         webSocketTask?.send(.string(text)) { _ in }
     }
 
-    func sendMouseAbs(x: Double, y: Double) {
+    func sendMouseAbs(x: Double, y: Double, force: Bool = false) {
+        let now = Date().timeIntervalSince1970
+        if !force && (now - lastMouseAbsSendTime) < 0.016 { return }
+        lastMouseAbsSendTime = now
         let clampedX = min(1.0, max(0.0, x))
         let clampedY = min(1.0, max(0.0, y))
         sendJSON(["type": "mouse_abs", "x": clampedX, "y": clampedY])
@@ -366,6 +486,9 @@ final class HostConnection: ObservableObject {
 
     func sendMouseRel(dx: Int, dy: Int) {
         guard dx != 0 || dy != 0 else { return }
+        let now = Date().timeIntervalSince1970
+        if (now - lastMouseRelSendTime) < 0.014 { return }
+        lastMouseRelSendTime = now
         sendJSON(["type": "mouse_rel", "dx": dx, "dy": dy])
     }
 

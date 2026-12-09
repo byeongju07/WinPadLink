@@ -17,13 +17,22 @@ namespace WinPadLinkHost
         private readonly NetworkStream _stream;
         private readonly object _writeLock = new object();
         private int _videoSending = 0;
+        private volatile int _lastSendMs = 0;
         public volatile bool Connected = true;
 
         public WsClient(TcpClient tcp)
         {
             _tcp = tcp;
             _tcp.NoDelay = true;
-            _tcp.SendBufferSize = 262144;
+            _tcp.SendBufferSize = 524288;
+            _tcp.ReceiveBufferSize = 262144;
+            _tcp.SendTimeout = 2500;
+            try
+            {
+                _tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            }
+            catch { }
+
             _stream = tcp.GetStream();
             Id = Guid.NewGuid().ToString("N").Substring(0, 8);
             EndPoint ep = tcp.Client.RemoteEndPoint;
@@ -31,31 +40,32 @@ namespace WinPadLinkHost
         }
 
         public NetworkStream Stream { get { return _stream; } }
+        public int LastSendMs { get { return _lastSendMs; } }
 
         public void SendText(string json)
         {
             if (!Connected) return;
             byte[] payload = Encoding.UTF8.GetBytes(json);
-            SendFrame(0x81, payload);
+            SendFrame(0x81, payload, false);
         }
 
         public void SendBinaryReliable(byte[] data)
         {
             if (!Connected) return;
-            SendFrame(0x82, data);
+            SendFrame(0x82, data, false);
         }
 
         public void TrySendVideoFrame(byte[] framePacket)
         {
             if (!Connected) return;
             if (Interlocked.CompareExchange(ref _videoSending, 1, 0) != 0)
-                return; // Drop frame if previous frame is still being transmitted
+                return; // Drop frame immediately if previous frame is still transmitting
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    SendFrame(0x82, framePacket);
+                    SendFrame(0x82, framePacket, true);
                 }
                 finally
                 {
@@ -67,49 +77,57 @@ namespace WinPadLinkHost
         public void SendPong(byte[] payload)
         {
             if (!Connected) return;
-            SendFrame(0x8A, payload ?? new byte[0]);
+            SendFrame(0x8A, payload ?? new byte[0], false);
         }
 
-        private void SendFrame(byte opcodeWithFin, byte[] payload)
+        private void SendFrame(byte opcodeWithFin, byte[] payload, bool measureDuration)
         {
             if (!Connected) return;
             try
             {
                 int len = payload.Length;
-                byte[] header;
+                int headerLen;
+                if (len <= 125) headerLen = 2;
+                else if (len <= 65535) headerLen = 4;
+                else headerLen = 10;
+
+                // Single contiguous buffer write avoids TCP split-packet latency!
+                byte[] frame = new byte[headerLen + len];
+                frame[0] = opcodeWithFin;
                 if (len <= 125)
                 {
-                    header = new byte[2];
-                    header[0] = opcodeWithFin;
-                    header[1] = (byte)len;
+                    frame[1] = (byte)len;
                 }
                 else if (len <= 65535)
                 {
-                    header = new byte[4];
-                    header[0] = opcodeWithFin;
-                    header[1] = 126;
-                    header[2] = (byte)((len >> 8) & 0xFF);
-                    header[3] = (byte)(len & 0xFF);
+                    frame[1] = 126;
+                    frame[2] = (byte)((len >> 8) & 0xFF);
+                    frame[3] = (byte)(len & 0xFF);
                 }
                 else
                 {
-                    header = new byte[10];
-                    header[0] = opcodeWithFin;
-                    header[1] = 127;
+                    frame[1] = 127;
                     long l = len;
                     for (int i = 0; i < 8; i++)
                     {
-                        header[9 - i] = (byte)(l & 0xFF);
+                        frame[9 - i] = (byte)(l & 0xFF);
                         l >>= 8;
                     }
                 }
 
+                if (len > 0)
+                    Buffer.BlockCopy(payload, 0, frame, headerLen, len);
+
+                long startTick = Environment.TickCount;
                 lock (_writeLock)
                 {
-                    _stream.Write(header, 0, header.Length);
-                    if (len > 0)
-                        _stream.Write(payload, 0, len);
-                    _stream.Flush();
+                    if (!Connected) return;
+                    _stream.Write(frame, 0, frame.Length);
+                }
+                if (measureDuration)
+                {
+                    int dt = (int)(Environment.TickCount - startTick);
+                    _lastSendMs = dt < 0 ? 0 : dt;
                 }
             }
             catch
@@ -155,6 +173,23 @@ namespace WinPadLinkHost
             get
             {
                 lock (_clientsLock) { return _clients.Count; }
+            }
+        }
+
+        public int MaxClientSendMs
+        {
+            get
+            {
+                int maxMs = 0;
+                lock (_clientsLock)
+                {
+                    for (int i = 0; i < _clients.Count; i++)
+                    {
+                        if (_clients[i].LastSendMs > maxMs)
+                            maxMs = _clients[i].LastSendMs;
+                    }
+                }
+                return maxMs;
             }
         }
 
@@ -374,19 +409,9 @@ namespace WinPadLinkHost
                         payload[i] = (byte)(payload[i] ^ maskKey[i & 3]);
                 }
 
-                if (opcode == 0x8) // Close
-                {
-                    break;
-                }
-                else if (opcode == 0x9) // Ping
-                {
-                    client.SendPong(payload);
-                    continue;
-                }
-                else if (opcode == 0xA) // Pong
-                {
-                    continue;
-                }
+                if (opcode == 0x8) break;
+                else if (opcode == 0x9) { client.SendPong(payload); continue; }
+                else if (opcode == 0xA) continue;
 
                 if (opcode != 0)
                 {

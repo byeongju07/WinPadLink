@@ -40,20 +40,20 @@ struct MonitorView: View {
                                         MonitorTouchOverlay(
                                             rightClickMode: rightClickMode,
                                             onTapAt: { nx, ny in
-                                                connection.sendMouseAbs(x: nx, y: ny)
+                                                connection.sendMouseAbs(x: nx, y: ny, force: true)
                                                 connection.sendMouseButton(rightClickMode ? "right" : "left", action: "click")
                                             },
                                             onDoubleTapAt: { nx, ny in
-                                                connection.sendMouseAbs(x: nx, y: ny)
+                                                connection.sendMouseAbs(x: nx, y: ny, force: true)
                                                 connection.sendMouseButton("left", action: "double")
                                             },
                                             onLongPressAt: { nx, ny in
-                                                connection.sendMouseAbs(x: nx, y: ny)
+                                                connection.sendMouseAbs(x: nx, y: ny, force: true)
                                                 connection.sendMouseButton("right", action: "click")
                                             },
                                             onDragStart: { nx, ny in
                                                 isDraggingMouse = true
-                                                connection.sendMouseAbs(x: nx, y: ny)
+                                                connection.sendMouseAbs(x: nx, y: ny, force: true)
                                                 connection.sendMouseButton(rightClickMode ? "right" : "left", action: "down")
                                             },
                                             onDragMove: { nx, ny in
